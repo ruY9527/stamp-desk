@@ -23,7 +23,7 @@
       'nav.menu': '打开导航菜单',
 
       'hero.badgeFormat': 'v{version} · MIT 开源免费',
-      'hero.badgeFallback': 'v1.0.0 · MIT 开源免费',
+      'hero.badgeFallback': 'v1.1.0 · MIT 开源免费',
       'hero.title': '本地离线 · 专业级 PDF 签章工作台',
       'hero.subtitle': '100% 本地离线不上传文档，国标毫米级公章尺寸，骑缝章、关键字智能定位、批量自动化与 P12 数字签名，一体呈现。',
       'hero.ctaDownload': '免费下载',
@@ -190,7 +190,7 @@
       'nav.menu': 'Open navigation menu',
 
       'hero.badgeFormat': 'v{version} · MIT Open Source',
-      'hero.badgeFallback': 'v1.0.0 · MIT Open Source',
+      'hero.badgeFallback': 'v1.1.0 · MIT Open Source',
       'hero.title': 'Offline-First. Precision PDF Stamping Desk.',
       'hero.subtitle': 'Your documents never leave your machine. National-standard millimetre seal sizing, cross-page binding seals, keyword-based auto placement, batch automation and P12 digital signatures — all in one place.',
       'hero.ctaDownload': 'Download for free',

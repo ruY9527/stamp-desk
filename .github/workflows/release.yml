@@ -73,6 +73,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # matrix.exclude 只能引用顶层维度；include 中的属性不算顶层 key。
+        # 声明 platform_group 顶层键，使下方按平台过滤的 exclude 合法。
+        platform_group: [win, mac]
         include:
           - target: win-x64
             os: windows-latest

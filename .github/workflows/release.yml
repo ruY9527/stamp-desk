@@ -67,9 +67,9 @@ jobs:
     name: 构建 ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.os }}
-    # 手动触发时按 platform 过滤：all 跑全部，win/mac 只跑对应目标
-    # Tag 触发（非 workflow_dispatch）时三个目标全部运行
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == matrix.platform_group }}
+    # 仅接受合法的 platform 取值；win/mac 的具体过滤由下方 matrix.exclude 完成
+    # 注意：job 级 if 只能引用 github / needs / vars / inputs，不能引用 matrix / runner
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'win' || inputs.platform == 'mac' }}
     strategy:
       fail-fast: false
       matrix:
@@ -87,11 +87,17 @@ jobs:
             os: macos-14
             builder_args: --mac --x64
             platform_group: mac
+        # 手动触发时按 platform 过滤：matrix 层允许引用 inputs（job 级 if 不行）
+        # 选 win → 排除所有 mac；选 mac → 排除所有 win；all 或 Tag 触发 → 排除不存在的分组（等于不过滤）
+        exclude:
+          - platform_group: ${{ inputs.platform == 'win' && 'mac' || '__none__' }}
+          - platform_group: ${{ inputs.platform == 'mac' && 'win' || '__none__' }}
     env:
       # 无签名证书时禁用自动搜索，避免 macOS 打包报错或卡住
       CSC_IDENTITY_AUTO_DISCOVERY: false
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
+      # job 级 env 不能引用 runner 上下文，改用 github.workspace 下的固定缓存目录
+      ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
+      ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/electron-builder
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -107,8 +113,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}/electron-cache
-            ${{ runner.temp }}/electron-builder-cache
+            ${{ github.workspace }}/.cache/electron
+            ${{ github.workspace }}/.cache/electron-builder
           key: ${{ runner.os }}-${{ matrix.target }}-electron-${{ hashFiles('**/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-electron-

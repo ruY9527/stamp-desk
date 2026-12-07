@@ -73,28 +73,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # matrix.exclude 只能引用顶层维度；include 中的属性不算顶层 key。
-        # 声明 platform_group 顶层键，使下方按平台过滤的 exclude 合法。
-        platform_group: [win, mac]
+        # target 作为唯一顶层维度：exclude 只能引用顶层维度，且 target 唯一，
+        # 不会像 platform_group 那样让两个 mac 目标竞争同一槽位导致其中一个被丢弃。
+        target: [win-x64, mac-arm64, mac-x64]
         include:
           - target: win-x64
             os: windows-latest
             builder_args: --win --x64
-            platform_group: win
           # macOS 统一用 macos-14 分别构建两种架构，避开已下线的 macos-13
           - target: mac-arm64
             os: macos-14
             builder_args: --mac --arm64
-            platform_group: mac
           - target: mac-x64
             os: macos-14
             builder_args: --mac --x64
-            platform_group: mac
         # 手动触发时按 platform 过滤：matrix 层允许引用 inputs（job 级 if 不行）
-        # 选 win → 排除所有 mac；选 mac → 排除所有 win；all 或 Tag 触发 → 排除不存在的分组（等于不过滤）
+        # 选 win → 排除两个 mac；选 mac → 排除 win；all 或 Tag 触发 → 排除不存在的值（等于不过滤）
         exclude:
-          - platform_group: ${{ inputs.platform == 'win' && 'mac' || '__none__' }}
-          - platform_group: ${{ inputs.platform == 'mac' && 'win' || '__none__' }}
+          - target: ${{ inputs.platform == 'win' && 'mac-arm64' || '__none__' }}
+          - target: ${{ inputs.platform == 'win' && 'mac-x64' || '__none__' }}
+          - target: ${{ inputs.platform == 'mac' && 'win-x64' || '__none__' }}
     env:
       # 无签名证书时禁用自动搜索，避免 macOS 打包报错或卡住
       CSC_IDENTITY_AUTO_DISCOVERY: false

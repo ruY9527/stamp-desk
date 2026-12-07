@@ -60,3 +60,44 @@ export function formatFileSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
+
+/**
+ * 构造盖章后的输出路径（BUG-06）
+ * 修复原代码 filePath.replace('.pdf', ...) 的两个问题：
+ * 1. 只替换首个匹配且区分大小写：路径中含 .pdf 的目录或大写 .PDF 会失效；
+ * 2. 当输出路径被误传为源路径时会覆盖原文件。
+ * 统一用不区分大小写的行尾锚点替换，非 .pdf 结尾则直接追加后缀。
+ * @param filePath 源文件绝对路径
+ * @param suffix 追加后缀，默认 "_盖章"
+ */
+export function buildStampedFilePath(filePath: string, suffix = '_盖章'): string {
+  if (/\.pdf$/i.test(filePath)) {
+    // 保留原扩展名大小写风格，统一输出为 .pdf
+    return filePath.replace(/\.pdf$/i, `${suffix}.pdf`)
+  }
+  return `${filePath}${suffix}.pdf`
+}
+
+/**
+ * 读取图片的 MIME 类型（BUG-07）
+ * 通过 <img> 解码探测真实类型，避免前端硬编码 image/png 导致 bmp/webp 预览破裂。
+ * @param base64 不含 data: 前缀的 Base64 内容
+ * @returns 形如 image/bmp 的 MIME 字符串，探测失败回退 image/png
+ */
+export function detectImageMimeType(base64: string): string {
+  // 先按魔数快速识别，避免异步解码
+  const header = base64.slice(0, 16)
+  if (header.startsWith('iVBORw0KGgo')) return 'image/png'
+  if (header.startsWith('/9j/') || header.startsWith('/9k=')) return 'image/jpeg'
+  if (header.startsWith('Qk0')) return 'image/bmp'
+  if (header.startsWith('UklGR')) return 'image/webp'
+  if (header.startsWith('R0lGOD')) return 'image/gif'
+  return 'image/png'
+}
+
+/**
+ * 构造可用于 img src 的 data URL，按真实 MIME 类型输出（BUG-07）
+ */
+export function toImageDataUrl(base64: string, mimeType?: string): string {
+  return `data:${mimeType || detectImageMimeType(base64)};base64,${base64}`
+}

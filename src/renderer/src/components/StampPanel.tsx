@@ -5,8 +5,11 @@
 
 import { useState } from 'react'
 import { useStampStore } from '../stores/useStampStore'
-import { fileToBase64, generateId } from '../utils/file'
-import type { StampConfig, CrossPageStampConfig } from '../types'
+import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType } from '../utils/file'
+import { clamp } from '../utils/coordinate'
+import { toast } from './Toast'
+import { confirmDialog } from './ConfirmDialog'
+import type { StampConfig, CrossPageStampConfig } from '@shared/index'
 
 export function StampPanel() {
   const stampConfigs = useStampStore((s) => s.stampConfigs)
@@ -22,6 +25,7 @@ export function StampPanel() {
   const crossPageStamps = useStampStore((s) => s.crossPageStamps)
   const addCrossPageStamp = useStampStore((s) => s.addCrossPageStamp)
   const removeCrossPageStamp = useStampStore((s) => s.removeCrossPageStamp)
+  const updateCrossPageStamp = useStampStore((s) => s.updateCrossPageStamp)
   const pdfFile = useStampStore((s) => s.pdfFile)
 
   const [activeTab, setActiveTab] = useState<'stamps' | 'templates' | 'crosspage'>('stamps')
@@ -29,36 +33,51 @@ export function StampPanel() {
   const [editingTemplateName, setEditingTemplateName] = useState('')
   const [viewingTemplateId, setViewingTemplateId] = useState<string | null>(null)
 
-  /** 添加印章(从文件选择) */
+  /** 添加印章(从文件选择)：BUG-07 按真实 MIME 类型记录并解码 */
   const handleAddStamp = async () => {
     const filePath = await window.electronAPI.selectStamp()
     if (!filePath) return
 
-    // 读取文件并转换为base64，保留原始图片不压缩
-    const buffer = await window.electronAPI.readFile(filePath)
-    const base64 = arrayBufferToBase64(buffer)
+    try {
+      // 读取文件并转换为base64，保留原始图片不压缩
+      const buffer = await window.electronAPI.readFile(filePath)
+      const base64 = arrayBufferToBase64(buffer)
+      const mimeType = detectImageMimeType(base64)
 
-    // 获取图片实际尺寸
-    const { width, height } = await getImageSize(base64)
+      // 获取图片实际尺寸（用真实 MIME 解码 bmp/webp）
+      const { width, height } = await getImageSize(base64, mimeType)
 
-    const config: StampConfig = {
-      id: generateId(),
-      name: filePath.split(/[/\\]/).pop() || '印章',
-      imageBase64: base64,
-      imagePath: filePath,
-      defaultWidth: width,
-      defaultHeight: height,
+      const config: StampConfig = {
+        id: generateId(),
+        name: filePath.split(/[/\\]/).pop() || '印章',
+        imageBase64: base64,
+        imagePath: filePath,
+        mimeType,
+        defaultWidth: width,
+        defaultHeight: height,
+      }
+
+      addStampConfig(config)
+      toast.success(`已添加印章：${config.name}`)
+    } catch (err) {
+      console.error('添加印章失败:', err)
+      toast.error('添加印章失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
-
-    addStampConfig(config)
   }
 
-  /** 删除模板 */
+  /** 删除模板（BUG-14：非阻塞确认） */
   const handleDeleteTemplate = async (templateId: string, e: React.MouseEvent) => {
     e.stopPropagation()
-    if (!confirm('确定删除此模板？')) return
+    const ok = await confirmDialog({
+      title: '删除模板',
+      message: '确定删除此模板？此操作不可撤销。',
+      confirmText: '删除',
+      danger: true,
+    })
+    if (!ok) return
     await window.electronAPI.deleteTemplate(templateId)
     deleteTemplate(templateId)
+    toast.info('模板已删除')
   }
 
   /** 开始重命名模板 */
@@ -97,16 +116,32 @@ export function StampPanel() {
     setEditingTemplateId(null)
   }
 
-  /** 添加骑缝章 */
+  /** 添加骑缝章（BUG-01：补唯一 id，参数走编辑控件） */
   const handleAddCrossPageStamp = () => {
     if (!selectedStampId || !pdfFile) return
     const config: CrossPageStampConfig = {
+      id: generateId(),
       stampConfigId: selectedStampId,
       side: 'right',
       heightPercent: 0.3,
       topPercent: 0.35,
     }
     addCrossPageStamp(config)
+    setActiveTab('crosspage')
+  }
+
+  /** BUG-01：更新骑缝章参数（夹取到 0-1，页码夹取到合法范围） */
+  const handleUpdateCrossPage = (
+    id: string,
+    patch: Partial<CrossPageStampConfig>
+  ) => {
+    const maxPage = pdfFile ? pdfFile.pageCount - 1 : 0
+    const normalized: Partial<CrossPageStampConfig> = { ...patch }
+    if (patch.heightPercent != null) normalized.heightPercent = clamp(patch.heightPercent, 0.05, 1)
+    if (patch.topPercent != null) normalized.topPercent = clamp(patch.topPercent, 0, 1)
+    if (patch.startPage != null) normalized.startPage = Math.round(clamp(patch.startPage, 0, maxPage))
+    if (patch.endPage != null) normalized.endPage = Math.round(clamp(patch.endPage, 0, maxPage))
+    updateCrossPageStamp(id, normalized)
   }
 
   return (
@@ -158,26 +193,28 @@ export function StampPanel() {
                   }`}
                 >
                   <img
-                    src={`data:image/png;base64,${config.imageBase64}`}
+                    src={toImageDataUrl(config.imageBase64, config.mimeType)}
                     alt={config.name}
                     className="w-full aspect-square object-contain"
                     draggable={false}
                   />
                   <p className="text-xs text-gray-600 mt-1 truncate">{config.name}</p>
-                  {/* 删除按钮 */}
+                  {/* 删除按钮：BUG-14 非阻塞提示 */}
                   <button
                     onClick={(e) => {
                       e.stopPropagation()
-                      // 检查是否有模板引用此印章
+                      // 检查是否有模板引用此印章（含骑缝章引用）
                       const referencingTemplates = templates.filter((tpl) =>
-                        tpl.stamps.some((s) => s.stampConfigId === config.id)
+                        tpl.stamps.some((s) => s.stampConfigId === config.id) ||
+                        (tpl.crossPageStamps || []).some((c) => c.stampConfigId === config.id)
                       )
                       if (referencingTemplates.length > 0) {
                         const names = referencingTemplates.map((t) => `"${t.name}"`).join('、')
-                        alert(`无法删除，该印章被以下模板引用：${names}\n请先删除相关模板`)
+                        toast.warning(`无法删除，该印章被以下模板引用：${names}；请先删除相关模板`)
                         return
                       }
                       removeStampConfig(config.id)
+                      toast.info('印章已删除')
                     }}
                     className="absolute top-1 right-1 w-5 h-5 bg-red-500 text-white rounded-full text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 hover:opacity-100 shadow"
                   >
@@ -228,7 +265,9 @@ export function StampPanel() {
                   )}
                   <div className="flex items-center justify-between mt-1">
                     <p className="text-xs text-gray-400">
-                      {tpl.stamps.length} 个印章 ·{' '}
+                      {tpl.stamps.length} 个印章
+                      {tpl.crossPageStamps && tpl.crossPageStamps.length > 0 &&
+                        ` · ${tpl.crossPageStamps.length} 个骑缝章`} ·{' '}
                       {new Date(tpl.createdAt).toLocaleDateString()}
                       {defaultTemplateId === tpl.id && (
                         <span className="ml-1 text-amber-600">★ 默认</span>
@@ -284,22 +323,24 @@ export function StampPanel() {
               </div>
 
               <div className="text-xs text-gray-400">
-                {tpl.stamps.length} 个印章 · 创建于 {new Date(tpl.createdAt).toLocaleString()}
+                {tpl.stamps.length} 个印章
+                {tpl.crossPageStamps && tpl.crossPageStamps.length > 0 &&
+                  ` · ${tpl.crossPageStamps.length} 个骑缝章`} · 创建于 {new Date(tpl.createdAt).toLocaleString()}
               </div>
 
               {sortedPages.map((pageIdx) => (
                 <div key={pageIdx} className="space-y-2">
                   <h4 className="text-xs font-medium text-gray-500">第 {pageIdx + 1} 页</h4>
-                  {stampsByPage[pageIdx].map((stamp, i) => {
+                  {stampsByPage[pageIdx].map((stamp) => {
                     const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
                     return (
                       <div
-                        key={i}
+                        key={stamp.id}
                         className="flex items-center gap-2 p-2 border border-gray-100 rounded bg-gray-50"
                       >
                         {config ? (
                           <img
-                            src={`data:image/png;base64,${config.imageBase64}`}
+                            src={toImageDataUrl(config.imageBase64, config.mimeType)}
                             alt={config.name}
                             className="w-10 h-10 object-contain flex-shrink-0"
                           />
@@ -321,6 +362,22 @@ export function StampPanel() {
                 </div>
               ))}
 
+              {/* BUG-01：模板详情中展示骑缝章配置 */}
+              {(tpl.crossPageStamps || []).length > 0 && (
+                <div className="space-y-1">
+                  <h4 className="text-xs font-medium text-gray-500">骑缝章</h4>
+                  {tpl.crossPageStamps!.map((cps) => {
+                    const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
+                    return (
+                      <div key={cps.id} className="text-xs text-gray-600 p-2 border border-gray-100 rounded bg-gray-50">
+                        {config?.name || '已删除的印章'} · {cps.side === 'left' ? '左侧' : '右侧'} ·
+                        高度 {Math.round(cps.heightPercent * 100)}%
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
               <button
                 onClick={() => handleToggleDefault(tpl.id)}
                 className={`w-full py-2 text-sm rounded-lg transition-colors ${
@@ -336,6 +393,7 @@ export function StampPanel() {
                 onClick={() => {
                   loadFromTemplate(tpl)
                   setViewingTemplateId(null)
+                  toast.success(`已应用模板：${tpl.name}`)
                 }}
                 className="w-full py-2 bg-blue-500 text-white text-sm rounded-lg hover:bg-blue-600 transition-colors"
               >
@@ -350,7 +408,7 @@ export function StampPanel() {
           <div className="space-y-3">
             <button
               onClick={handleAddCrossPageStamp}
-              disabled={!selectedStampId}
+              disabled={!selectedStampId || !pdfFile}
               className="w-full py-2 border-2 border-dashed border-gray-300 rounded-lg text-sm text-gray-500 hover:border-blue-400 hover:text-blue-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               + 添加骑缝章
@@ -362,31 +420,108 @@ export function StampPanel() {
               </p>
             )}
 
-            {crossPageStamps.map((cps, index) => {
+            {crossPageStamps.map((cps) => {
               const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
+              const maxPage = pdfFile ? pdfFile.pageCount - 1 : 0
               return (
                 <div
-                  key={index}
+                  key={cps.id}
                   className="p-3 border border-gray-200 rounded-lg space-y-2"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-medium">
+                    <span className="text-sm font-medium truncate">
                       {config?.name || '未知印章'}
                     </span>
                     <button
-                      onClick={() => removeCrossPageStamp(index)}
+                      onClick={() => {
+                        removeCrossPageStamp(cps.id)
+                        toast.info('骑缝章已移除')
+                      }}
                       className="text-red-500 text-xs hover:underline"
                     >
                       删除
                     </button>
                   </div>
-                  <div className="flex gap-2 text-xs">
-                    <span className="px-2 py-0.5 bg-gray-100 rounded">
-                      {cps.side === 'left' ? '左侧' : '右侧'}
-                    </span>
-                    <span className="px-2 py-0.5 bg-gray-100 rounded">
-                      高度: {Math.round(cps.heightPercent * 100)}%
-                    </span>
+
+                  {/* BUG-01：位置（左/右） */}
+                  <label className="flex items-center gap-2 text-xs text-gray-600">
+                    <span className="w-14">位置</span>
+                    <select
+                      value={cps.side}
+                      onChange={(e) =>
+                        handleUpdateCrossPage(cps.id, { side: e.target.value as 'left' | 'right' })
+                      }
+                      className="flex-1 border border-gray-200 rounded px-1 py-0.5 text-xs"
+                    >
+                      <option value="right">右侧</option>
+                      <option value="left">左侧</option>
+                    </select>
+                  </label>
+
+                  {/* BUG-01：印章高度百分比 */}
+                  <label className="block text-xs text-gray-600">
+                    <div className="flex justify-between">
+                      <span>印章高度</span>
+                      <span>{Math.round(cps.heightPercent * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={1}
+                      step={0.01}
+                      value={cps.heightPercent}
+                      onChange={(e) =>
+                        handleUpdateCrossPage(cps.id, { heightPercent: Number(e.target.value) })
+                      }
+                      className="w-full"
+                    />
+                  </label>
+
+                  {/* BUG-01：距离顶部百分比 */}
+                  <label className="block text-xs text-gray-600">
+                    <div className="flex justify-between">
+                      <span>距顶部</span>
+                      <span>{Math.round(cps.topPercent * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={cps.topPercent}
+                      onChange={(e) =>
+                        handleUpdateCrossPage(cps.id, { topPercent: Number(e.target.value) })
+                      }
+                      className="w-full"
+                    />
+                  </label>
+
+                  {/* BUG-01：页码范围（0 基，留空表示全部页） */}
+                  <div className="flex items-center gap-2 text-xs text-gray-600">
+                    <span className="w-14">页码范围</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={maxPage}
+                      value={cps.startPage ?? 0}
+                      onChange={(e) =>
+                        handleUpdateCrossPage(cps.id, { startPage: Number(e.target.value) })
+                      }
+                      className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
+                      title="起始页（从1开始显示）"
+                    />
+                    <span>至</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={maxPage}
+                      value={cps.endPage ?? maxPage}
+                      onChange={(e) =>
+                        handleUpdateCrossPage(cps.id, { endPage: Number(e.target.value) })
+                      }
+                      className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
+                      title="结束页（从1开始显示）"
+                    />
                   </div>
                 </div>
               )
@@ -394,7 +529,7 @@ export function StampPanel() {
 
             {crossPageStamps.length > 0 && (
               <p className="text-xs text-gray-400">
-                骑缝章将在导出PDF时自动应用到所有页面
+                骑缝章将在导出PDF时按页切片自动应用到所选页面
               </p>
             )}
           </div>
@@ -404,48 +539,14 @@ export function StampPanel() {
   )
 }
 
-/** ArrayBuffer转Base64 */
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer)
-  let binary = ''
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i])
-  }
-  return btoa(binary)
-}
-
-/** 获取图片原始尺寸 */
-function getImageSize(base64: string): Promise<{ width: number; height: number }> {
+/**
+ * 获取图片原始尺寸（BUG-07：按真实 MIME 解码，兼容 bmp/webp/gif）
+ */
+function getImageSize(base64: string, mimeType?: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve) => {
     const img = new Image()
-    img.onload = () => resolve({ width: img.width, height: img.height })
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight })
     img.onerror = () => resolve({ width: 200, height: 200 })
-    img.src = `data:image/png;base64,${base64}`
-  })
-}
-
-/** 使用canvas调整图片大小(替代sharp) */
-function resizeImageWithCanvas(base64: string, targetWidth: number, targetHeight: number): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new Image()
-    img.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = targetWidth
-      canvas.height = targetHeight
-      const ctx = canvas.getContext('2d')!
-      ctx.clearRect(0, 0, targetWidth, targetHeight)
-      // 保持宽高比居中绘制
-      const scale = Math.min(targetWidth / img.width, targetHeight / img.height)
-      const drawWidth = img.width * scale
-      const drawHeight = img.height * scale
-      const drawX = (targetWidth - drawWidth) / 2
-      const drawY = (targetHeight - drawHeight) / 2
-      ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight)
-      // 导出为PNG base64 (去掉data:image/png;base64,前缀)
-      const dataUrl = canvas.toDataURL('image/png')
-      resolve(dataUrl.split(',')[1])
-    }
-    img.onerror = () => resolve(base64)
-    img.src = `data:image/png;base64,${base64}`
+    img.src = toImageDataUrl(base64, mimeType)
   })
 }

@@ -4,7 +4,15 @@
  */
 
 import { create } from 'zustand'
-import type { PdfFileInfo, StampConfig, PageStamp, StampTemplate, BatchTask, CrossPageStampConfig } from '@/types'
+import type {
+  PdfFileInfo,
+  StampConfig,
+  PageStamp,
+  StampTemplate,
+  BatchTask,
+  CrossPageStampConfig,
+} from '@shared/index'
+import { generateId } from '../utils/file'
 
 /** 应用状态接口 */
 interface StampState {
@@ -39,74 +47,70 @@ interface StampState {
   defaultTemplateId: string | null
 
   // === 操作 ===
-  /** 设置PDF文件信息 */
   setPdfFile: (file: PdfFileInfo | null) => void
-  /** 设置PDF Buffer */
   setPdfBuffer: (buffer: ArrayBuffer | null) => void
-  /** 设置当前页码 */
   setCurrentPage: (page: number) => void
-  /** 设置缩放比例 */
   setZoom: (zoom: number) => void
-  /** 添加印章配置 */
   addStampConfig: (config: StampConfig) => void
-  /** 设置印章配置列表(替换) */
   setStampConfigs: (configs: StampConfig[]) => void
-  /** 移除印章配置 */
   removeStampConfig: (id: string) => void
-  /** 选中印章 */
   selectStamp: (id: string | null) => void
-  /** 在页面上放置印章 */
-  placeStamp: (pageIndex: number, stamp: PageStamp) => void
-  /** 移除页面上的印章 */
-  removePageStamp: (pageIndex: number, stampIndex: number) => void
-  /** 更新印章位置 */
-  updateStampPosition: (pageIndex: number, stampIndex: number, position: PageStamp['position']) => void
-  /** 添加骑缝章配置 */
+  /** 放置印章：内部保证生成唯一 id（BUG-11 数组下标作 key 会串位） */
+  placeStamp: (pageIndex: number, stamp: Omit<PageStamp, 'id'> & { id?: string }) => void
+  /** 按印章唯一 id 移除（BUG-11） */
+  removePageStamp: (pageIndex: number, stampId: string) => void
+  /** 按印章唯一 id 更新位置（BUG-11） */
+  updateStampPosition: (pageIndex: number, stampId: string, position: PageStamp['position']) => void
   addCrossPageStamp: (config: CrossPageStampConfig) => void
-  /** 移除骑缝章配置 */
-  removeCrossPageStamp: (index: number) => void
-  /** 添加批量任务 */
+  /** 按骑缝章唯一 id 移除（BUG-01） */
+  removeCrossPageStamp: (id: string) => void
+  /** 按骑缝章唯一 id 更新参数（BUG-01 参数编辑闭环） */
+  updateCrossPageStamp: (id: string, updates: Partial<CrossPageStampConfig>) => void
   addBatchTask: (task: BatchTask) => void
-  /** 更新批量任务状态 */
   updateBatchTask: (id: string, updates: Partial<BatchTask>) => void
-  /** 清空批量任务 */
   clearBatchTasks: () => void
-  /** 设置模板列表 */
   setTemplates: (templates: StampTemplate[]) => void
-  /** 设置默认模板ID */
   setDefaultTemplateId: (id: string | null) => void
-  /** 删除模板 */
   deleteTemplate: (templateId: string) => void
-  /** 从模板加载印章 */
   loadFromTemplate: (template: StampTemplate) => void
-  /** 保存当前状态为模板 */
   saveAsTemplate: (name: string) => StampTemplate
-  /** 重置所有状态 */
+  /** 重置工作区：仅清空 PDF 与盖章布局，保留印章库与模板（BUG-04） */
+  resetWorkspace: () => void
+  /** 完全重置（语义化保留，实际 UI 不再直接调用） */
   reset: () => void
+}
+
+/** 工作区状态：切换/重置 PDF 时清空，印章库与模板不在其中 */
+const workspaceState = {
+  pdfFile: null,
+  pdfBuffer: null,
+  currentPage: 0,
+  pageStamps: {} as Record<number, PageStamp[]>,
+  crossPageStamps: [] as CrossPageStampConfig[],
+  batchTasks: [] as BatchTask[],
 }
 
 /** 初始状态 */
 const initialState = {
-  pdfFile: null,
-  pdfBuffer: null,
-  currentPage: 0,
+  ...workspaceState,
   zoom: 1,
-  stampConfigs: [],
+  stampConfigs: [] as StampConfig[],
   selectedStampId: null,
-  pageStamps: {},
-  crossPageStamps: [],
-  batchTasks: [],
-  templates: [],
+  templates: [] as StampTemplate[],
   defaultTemplateId: null,
 }
 
-/**
- * 创建 Zustand Store
- */
 export const useStampStore = create<StampState>((set, get) => ({
   ...initialState,
 
-  setPdfFile: (file) => set({ pdfFile: file, currentPage: 0 }),
+  // BUG-11：切换 PDF 时清空旧文档的印章布局，避免残留在同一坐标
+  setPdfFile: (file) =>
+    set({
+      pdfFile: file,
+      currentPage: 0,
+      pageStamps: {},
+      crossPageStamps: [],
+    }),
 
   setPdfBuffer: (buffer) => set({ pdfBuffer: buffer }),
 
@@ -120,9 +124,7 @@ export const useStampStore = create<StampState>((set, get) => ({
   setZoom: (zoom) => set({ zoom: Math.max(0.25, Math.min(3, zoom)) }),
 
   addStampConfig: (config) =>
-    set((state) => ({
-      stampConfigs: [...state.stampConfigs, config],
-    })),
+    set((state) => ({ stampConfigs: [...state.stampConfigs, config] })),
 
   setStampConfigs: (configs) => set({ stampConfigs: configs }),
 
@@ -138,44 +140,46 @@ export const useStampStore = create<StampState>((set, get) => ({
     set((state) => ({
       pageStamps: {
         ...state.pageStamps,
-        [pageIndex]: [...(state.pageStamps[pageIndex] || []), stamp],
+        // BUG-11：每个印章分配稳定唯一 id，供 React key 与后续拖动定位使用
+        [pageIndex]: [...(state.pageStamps[pageIndex] || []), { ...stamp, id: stamp.id || generateId() }],
       },
     })),
 
-  removePageStamp: (pageIndex, stampIndex) =>
+  removePageStamp: (pageIndex, stampId) =>
     set((state) => ({
       pageStamps: {
         ...state.pageStamps,
-        [pageIndex]: (state.pageStamps[pageIndex] || []).filter((_, i) => i !== stampIndex),
+        [pageIndex]: (state.pageStamps[pageIndex] || []).filter((s) => s.id !== stampId),
       },
     })),
 
-  updateStampPosition: (pageIndex, stampIndex, position) =>
-    set((state) => {
-      const stamps = [...(state.pageStamps[pageIndex] || [])]
-      stamps[stampIndex] = { ...stamps[stampIndex], position }
-      return {
-        pageStamps: {
-          ...state.pageStamps,
-          [pageIndex]: stamps,
-        },
-      }
-    }),
+  updateStampPosition: (pageIndex, stampId, position) =>
+    set((state) => ({
+      pageStamps: {
+        ...state.pageStamps,
+        [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) =>
+          s.id === stampId ? { ...s, position } : s
+        ),
+      },
+    })),
 
   addCrossPageStamp: (config) =>
     set((state) => ({
-      crossPageStamps: [...state.crossPageStamps, config],
+      crossPageStamps: [...state.crossPageStamps, { ...config, id: config.id || generateId() }],
     })),
 
-  removeCrossPageStamp: (index) =>
+  removeCrossPageStamp: (id) =>
     set((state) => ({
-      crossPageStamps: state.crossPageStamps.filter((_, i) => i !== index),
+      crossPageStamps: state.crossPageStamps.filter((c) => c.id !== id),
+    })),
+
+  updateCrossPageStamp: (id, updates) =>
+    set((state) => ({
+      crossPageStamps: state.crossPageStamps.map((c) => (c.id === id ? { ...c, ...updates } : c)),
     })),
 
   addBatchTask: (task) =>
-    set((state) => ({
-      batchTasks: [...state.batchTasks, task],
-    })),
+    set((state) => ({ batchTasks: [...state.batchTasks, task] })),
 
   updateBatchTask: (id, updates) =>
     set((state) => ({
@@ -191,9 +195,11 @@ export const useStampStore = create<StampState>((set, get) => ({
   deleteTemplate: (templateId) =>
     set((state) => ({
       templates: state.templates.filter((t) => t.id !== templateId),
-      defaultTemplateId: state.defaultTemplateId === templateId ? null : state.defaultTemplateId,
+      defaultTemplateId:
+        state.defaultTemplateId === templateId ? null : state.defaultTemplateId,
     })),
 
+  // BUG-01：模板加载同时恢复普通章与骑缝章配置
   loadFromTemplate: (template) => {
     const stampsByPage: Record<number, PageStamp[]> = {}
     for (const stamp of template.stamps) {
@@ -201,20 +207,31 @@ export const useStampStore = create<StampState>((set, get) => ({
       if (!stampsByPage[page]) stampsByPage[page] = []
       stampsByPage[page].push(stamp)
     }
-    set({ pageStamps: stampsByPage })
+    set({
+      pageStamps: stampsByPage,
+      crossPageStamps: (template.crossPageStamps || []).map((c) => ({
+        ...c,
+        id: c.id || generateId(),
+      })),
+    })
   },
 
+  // BUG-01：保存模板时把骑缝章配置一并持久化
   saveAsTemplate: (name) => {
-    const { pageStamps } = get()
+    const { pageStamps, crossPageStamps } = get()
     const allStamps: PageStamp[] = Object.values(pageStamps).flat()
     const template: StampTemplate = {
-      id: `tpl_${Date.now()}`,
+      id: `tpl_${generateId()}`,
       name,
       stamps: allStamps,
+      crossPageStamps,
       createdAt: Date.now(),
     }
     return template
   },
+
+  // BUG-04：只重置工作区，印章库 stampConfigs 与 templates 保持不动
+  resetWorkspace: () => set(workspaceState),
 
   reset: () => set(initialState),
 }))

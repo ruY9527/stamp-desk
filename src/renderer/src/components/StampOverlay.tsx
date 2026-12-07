@@ -3,23 +3,24 @@
  * 使用 react-rnd 实现印章的拖拽和缩放
  */
 
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import { Rnd } from 'react-rnd'
 import { useStampStore } from '../stores/useStampStore'
-import type { StampConfig, PageStamp } from '../types'
+import { toImageDataUrl } from '../utils/file'
+import { clamp } from '../utils/coordinate'
+import type { StampConfig, PageStamp } from '@shared/index'
 
 interface StampOverlayProps {
-  /** 印章记录 */
+  /** 印章记录（含唯一 id，BUG-11） */
   stamp: PageStamp
   /** 印章配置 */
   stampConfig: StampConfig
-  /** canvas宽度(px) */
+  /** canvas CSS 宽度(px) */
   canvasWidth: number
-  /** canvas高度(px) */
+  /** canvas CSS 高度(px) */
   canvasHeight: number
   /** 页码 */
   pageIndex: number
-  /** 印章索引 */
-  stampIndex: number
 }
 
 export function StampOverlay({
@@ -28,16 +29,29 @@ export function StampOverlay({
   canvasWidth,
   canvasHeight,
   pageIndex,
-  stampIndex,
 }: StampOverlayProps) {
   const updateStampPosition = useStampStore((s) => s.updateStampPosition)
   const removePageStamp = useStampStore((s) => s.removePageStamp)
 
-  // 转换为canvas像素坐标
+  // 归一化坐标 → canvas CSS 像素坐标
   const x = stamp.position.x * canvasWidth
   const y = stamp.position.y * canvasHeight
   const width = stamp.position.width * canvasWidth
   const height = stamp.position.height * canvasHeight
+
+  /** 保存位置：所有坐标做 0~1 clamp，防止拖出页面后导出越界（BUG-11） */
+  const commitPosition = (patch: Partial<PageStamp['position']>) => {
+    const position = {
+      ...stamp.position,
+      ...patch,
+      x: clamp(patch.x ?? stamp.position.x, 0, 1),
+      y: clamp(patch.y ?? stamp.position.y, 0, 1),
+      width: clamp(patch.width ?? stamp.position.width, 0.01, 1),
+      height: clamp(patch.height ?? stamp.position.height, 0.01, 1),
+    }
+    // 用印章唯一 id 定位，删除/插入中间印章不会串位（BUG-11）
+    updateStampPosition(pageIndex, stamp.id, position)
+  }
 
   return (
     <Rnd
@@ -47,19 +61,15 @@ export function StampOverlay({
       minHeight={30}
       bounds="parent"
       dragHandleClassName="stamp-drag-handle"
-      onClick={(e) => e.stopPropagation()}
-      // 拖拽结束回调
+      onClick={(e: ReactMouseEvent) => e.stopPropagation()}
       onDragStop={(_e, d) => {
-        updateStampPosition(pageIndex, stampIndex, {
-          ...stamp.position,
+        commitPosition({
           x: d.x / canvasWidth,
           y: d.y / canvasHeight,
         })
       }}
-      // 缩放结束回调
       onResizeStop={(_e, _direction, ref, _delta, position) => {
-        updateStampPosition(pageIndex, stampIndex, {
-          ...stamp.position,
+        commitPosition({
           x: position.x / canvasWidth,
           y: position.y / canvasHeight,
           width: parseFloat(ref.style.width) / canvasWidth,
@@ -71,17 +81,18 @@ export function StampOverlay({
       <div
         className="w-full h-full relative group"
         title={stampConfig.name}
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e: ReactMouseEvent) => e.stopPropagation()}
       >
-        {/* 印章图片 (拖拽区域) */}
+        {/* 印章图片（拖拽区域）：使用真实 MIME 类型，object-fill 确保与导出尺寸一致（BUG-03/07） */}
         <div className="stamp-drag-handle w-full h-full cursor-move">
           <img
-            src={`data:image/png;base64,${stampConfig.imageBase64}`}
+            src={toImageDataUrl(stampConfig.imageBase64, stampConfig.mimeType)}
             alt={stampConfig.name}
-            className="w-full h-full object-contain pointer-events-none"
+            className="w-full h-full object-fill pointer-events-none"
             style={{
               transform: `rotate(${stamp.position.rotation}deg)`,
-              opacity: 0.85,
+              // BUG-11：使用印章自身透明度，默认 1
+              opacity: stamp.position.opacity ?? 1,
             }}
             draggable={false}
           />
@@ -89,27 +100,22 @@ export function StampOverlay({
 
         {/* 操作按钮 - 放在印章内部右上角，始终可点击 */}
         <div className="absolute top-0 right-0 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-          {/* 旋转按钮 */}
           <button
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation()
-              updateStampPosition(pageIndex, stampIndex, {
-                ...stamp.position,
-                rotation: (stamp.position.rotation + 15) % 360,
-              })
+              commitPosition({ rotation: (stamp.position.rotation + 15) % 360 })
             }}
             className="w-6 h-6 bg-blue-500 text-white rounded text-xs flex items-center justify-center hover:bg-blue-600 shadow cursor-pointer"
             title="旋转15°"
           >
             ↻
           </button>
-          {/* 删除按钮 */}
           <button
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation()
-              removePageStamp(pageIndex, stampIndex)
+              removePageStamp(pageIndex, stamp.id)
             }}
             className="w-6 h-6 bg-red-500 text-white rounded text-xs flex items-center justify-center hover:bg-red-600 shadow cursor-pointer"
             title="删除印章"

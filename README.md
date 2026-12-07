@@ -80,9 +80,48 @@ npm run dev
 # 打包 Windows 版本
 npm run build:win
 
-# 打包 macOS 版本
+# 打包 macOS 版本（arm64 + x64）
+npm run build:mac
+
+# 不指定平台，按默认目标打包
 npm run electron:build
 ```
+
+## 自动化构建与发版
+
+项目内置两条 GitHub Actions 流水线，配置文件位于 `.github/workflows/`。
+
+### 持续集成（CI）
+
+- **触发**：向 `main` / `master` 分支 Push、针对这两个分支提交 Pull Request，或在 Actions 页面手动点击 `Run workflow`。
+- 仅 `plan/**` 与 `*.md` 变更不会触发 CI，避免浪费构建额度。
+- 检查内容：`npm ci` → `npm run typecheck` → `npx vite build`。同一分支上新的运行会取消尚未完成的旧运行。
+
+### 正式发版（Tag 自动发布）
+
+1. 确认代码已合并到 `main`，并将 `package.json` 中的 `version` 更新为目标版本（如 `1.0.1`）；
+2. 提交版本号变更：
+   ```bash
+   git add package.json && git commit -m "chore: bump version to 1.0.1"
+   git push origin main
+   ```
+3. 打 `v*` 标签并推送（标签去掉 `v` 后必须与 `package.json` 的 `version` 完全一致，否则流水线报错退出）：
+   ```bash
+   git tag v1.0.1
+   git push origin v1.0.1
+   ```
+4. 流水线自动完成：前置校验 → Windows x64 / macOS arm64 / macOS x64 三平台并行打包 → 汇总产物并生成 `SHA256SUMS.txt` → 发布 GitHub Release。
+
+标签名包含 `-alpha` / `-beta` / `-rc` 时（如 `v1.1.0-beta.1`）会自动识别为预发布版本。
+
+### 手动测试单平台打包
+
+在仓库 **Actions** 页面选择 `Release` 工作流，点击 **Run workflow**，按需选择：
+
+- `platform`：选 `win` 或 `mac` 只构建对应平台，选 `all` 构建全部三个目标；
+- `create_release`：保持默认 `false`，产物仅作为 Workflow Artifact 保留 14 天，不会创建 GitHub Release；只有确实需要发布时才勾选 `true`。
+
+> 首次启用发版前，请在仓库 **Settings → Actions → General → Workflow permissions** 中确认已授予 `Read and write permissions`，否则发布步骤没有权限创建 Release。
 
 ## 系统要求
 

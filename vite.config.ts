@@ -45,6 +45,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src/renderer/src'),
+      // 【BUG-10】共享类型别名：渲染进程可直接 import from '@shared/index'
+      '@shared': path.resolve(__dirname, 'src/types'),
     },
   },
   root: 'src/renderer',

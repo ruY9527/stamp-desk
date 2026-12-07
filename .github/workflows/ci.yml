@@ -1,0 +1,44 @@
+# StampDesk 持续集成：日常 Push / PR 的快速静态检查与构建验证
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    # 仅规划文档或 Markdown 变更不触发 CI，避免浪费构建额度
+    paths-ignore:
+      - 'plan/**'
+      - '**.md'
+  pull_request:
+    branches: [main, master]
+  # 支持在 Actions 页面手动触发
+  workflow_dispatch:
+
+# 同一 ref 上如果又来一次运行，取消尚未完成的旧运行（release 不受影响）
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 类型检查与构建验证
+    runs-on: ubuntu-latest
+    steps:
+      # 检出源码
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # Node.js 20 + npm 缓存，加速依赖安装
+      - name: 安装 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: TypeScript 类型检查
+        run: npm run typecheck
+
+      - name: Vite 构建验证
+        run: npx vite build

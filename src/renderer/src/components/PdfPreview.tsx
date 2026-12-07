@@ -7,6 +7,9 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
+import { toImageDataUrl } from '../utils/file'
+import { clamp } from '../utils/coordinate'
+import type { CrossPageStampConfig } from '@shared/index'
 
 // 设置pdf.js worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -24,94 +27,169 @@ export function PdfPreview() {
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const placeStamp = useStampStore((s) => s.placeStamp)
   const pageStamps = useStampStore((s) => s.pageStamps)
+  const crossPageStamps = useStampStore((s) => s.crossPageStamps)
+  const pdfFile = useStampStore((s) => s.pdfFile)
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
+  // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
   const [rendering, setRendering] = useState(false)
 
-  // 加载PDF文档
+  // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态）
   useEffect(() => {
     if (!pdfBuffer) return
+    let cancelled = false
+    setPdfDoc(null)
     const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer })
-    loadingTask.promise.then(setPdfDoc)
+    loadingTask.promise
+      .then((doc) => {
+        if (!cancelled) setPdfDoc(doc)
+        else void doc.destroy()
+      })
+      .catch((err) => console.error('加载PDF失败:', err))
     return () => {
+      cancelled = true
       loadingTask.destroy()
     }
   }, [pdfBuffer])
 
-  // 渲染当前页面
+  // 渲染当前页面：BUG-08 切换页码/缩放时取消上一次渲染任务，避免竞态覆盖
   useEffect(() => {
     if (!pdfDoc || !canvasRef.current) return
 
     let cancelled = false
+    let renderTask: pdfjsLib.RenderTask | null = null
 
     const renderPage = async () => {
       setRendering(true)
-      const page = await pdfDoc.getPage(currentPage + 1) // pdf.js 页码从1开始
-      const viewport = page.getViewport({ scale: zoom * 1.5 }) // 基础分辨率1.5x
+      try {
+        const page = await pdfDoc.getPage(currentPage + 1) // pdf.js 页码从1开始
+        if (cancelled) return
 
-      const canvas = canvasRef.current!
-      const context = canvas.getContext('2d')!
-      canvas.height = viewport.height
-      canvas.width = viewport.width
+        const dpr = window.devicePixelRatio || 1
+        // CSS 视口用于布局与坐标换算；渲染视口按 DPR 放大保证高清（BUG-12）
+        const cssViewport = page.getViewport({ scale: zoom })
+        const renderViewport = page.getViewport({ scale: zoom * dpr })
 
-      setCanvasSize({ width: viewport.width, height: viewport.height })
+        const canvas = canvasRef.current!
+        const context = canvas.getContext('2d')!
+        canvas.width = Math.floor(renderViewport.width)
+        canvas.height = Math.floor(renderViewport.height)
+        canvas.style.width = `${cssViewport.width}px`
+        canvas.style.height = `${cssViewport.height}px`
 
-      await page.render({
-        canvasContext: context,
-        viewport,
-      }).promise
+        // 覆盖层统一使用 CSS 逻辑尺寸，避免高分屏下坐标偏移（BUG-12）
+        setCanvasSize({ width: cssViewport.width, height: cssViewport.height })
 
-      if (!cancelled) {
-        setRendering(false)
+        renderTask = page.render({
+          canvasContext: context,
+          viewport: renderViewport,
+        })
+        await renderTask.promise
+      } catch (err) {
+        // 故意取消渲染属于正常流程，忽略
+        if (!cancelled) console.error('渲染PDF页面失败:', err)
+      } finally {
+        if (!cancelled) setRendering(false)
       }
     }
 
-    renderPage()
+    void renderPage()
 
     return () => {
       cancelled = true
+      // 取消尚未完成的渲染任务，防止旧页面绘制到新 canvas（BUG-08）
+      try {
+        renderTask?.cancel()
+      } catch {
+        // 任务已结束时 cancel 可能抛错，忽略
+      }
     }
   }, [pdfDoc, currentPage, zoom])
 
-  /** 点击PDF页面放置印章 */
+  /** 点击PDF页面放置印章：按 canvas 实际像素比例计算尺寸，修正非正方形页面变形（BUG-03） */
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!selectedStampId || !canvasRef.current) return
+      if (!selectedStampId || !canvasRef.current || canvasSize.width <= 0) return
 
       const rect = canvasRef.current.getBoundingClientRect()
       const x = e.clientX - rect.left
       const y = e.clientY - rect.top
 
-      // 转换为归一化坐标
-      const normX = x / canvasSize.width
-      const normY = y / canvasSize.height
-
       const config = stampConfigs.find((c) => c.id === selectedStampId)
       if (!config) return
 
-      // 印章归一化尺寸 (默认占页面宽度的15%)
+      // 印章默认占页面 CSS 宽度的 15%
       const stampNormWidth = 0.15
-      const stampNormHeight = (config.defaultHeight / config.defaultWidth) * stampNormWidth
+      // BUG-03：归一化高度必须乘以宽高比 (canvasW/canvasH)，
+      // 否则 A4 竖版上 1:1 的方章会被拉高，横版则被压扁。
+      const pixelWidth = stampNormWidth * canvasSize.width
+      const pixelHeight = (config.defaultHeight / config.defaultWidth) * pixelWidth
+      const stampNormHeight = pixelHeight / canvasSize.height
 
       const position = {
-        x: normX - stampNormWidth / 2,
-        y: normY - stampNormHeight / 2,
+        x: clamp(x / rect.width - stampNormWidth / 2, 0, 1 - stampNormWidth),
+        y: clamp(y / rect.height - stampNormHeight / 2, 0, 1 - stampNormHeight),
         width: stampNormWidth,
         height: stampNormHeight,
         rotation: 0,
         pageIndex: currentPage,
+        opacity: 1,
       }
 
-      placeStamp(currentPage, {
-        stampConfigId: selectedStampId,
-        position,
-      })
+      placeStamp(currentPage, { stampConfigId: selectedStampId, position })
     },
     [selectedStampId, canvasSize, stampConfigs, currentPage, placeStamp]
   )
 
   const currentPageStamps = pageStamps[currentPage] || []
+
+  /** BUG-01：骑缝章切片预览，按导出相同的切片公式在当前页边缘渲染对应分块 */
+  const renderCrossPagePreview = (cps: CrossPageStampConfig) => {
+    const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
+    if (!config || canvasSize.width <= 0 || !pdfFile || pdfFile.pageCount < 1) return null
+
+    // 页码范围过滤（startPage/endPage 为 0 基）
+    if (cps.startPage != null && currentPage < cps.startPage) return null
+    if (cps.endPage != null && currentPage > cps.endPage) return null
+
+    const imgW = config.defaultWidth || 1
+    const imgH = config.defaultHeight || 1
+    const pageCount = pdfFile.pageCount
+
+    // 与 pdfService.applyCrossPageStamps 完全一致的切片计算
+    const sliceX = Math.floor((currentPage * imgW) / pageCount)
+    const nextX = Math.floor(((currentPage + 1) * imgW) / pageCount)
+    const sliceW = Math.max(1, nextX - sliceX)
+
+    const stampHeightPx = cps.heightPercent * canvasSize.height
+    const totalWidthPx = stampHeightPx * (imgW / imgH)
+    const sliceWidthPx = totalWidthPx * (sliceW / imgW)
+    const leftPx = cps.side === 'right' ? canvasSize.width - sliceWidthPx : 0
+    const topPx = cps.topPercent * canvasSize.height
+
+    return (
+      <div
+        key={cps.id}
+        className="absolute overflow-hidden pointer-events-none border border-blue-300/40"
+        style={{ left: leftPx, top: topPx, width: sliceWidthPx, height: stampHeightPx }}
+        title={`骑缝章（第 ${currentPage + 1} 页切片）`}
+      >
+        <img
+          src={toImageDataUrl(config.imageBase64, config.mimeType)}
+          alt="骑缝章切片"
+          className="absolute max-w-none"
+          style={{
+            width: totalWidthPx,
+            height: stampHeightPx,
+            left: -((sliceX / imgW) * totalWidthPx),
+            top: 0,
+          }}
+          draggable={false}
+        />
+      </div>
+    )
+  }
 
   return (
     <div className="flex-1 overflow-auto bg-gray-100 p-4" ref={containerRef}>
@@ -129,20 +207,22 @@ export function PdfPreview() {
             </div>
           )}
 
+          {/* 骑缝章切片预览（BUG-01） */}
+          {canvasSize.width > 0 && crossPageStamps.map(renderCrossPagePreview)}
+
           {/* 印章覆盖层 */}
           {canvasSize.width > 0 &&
-            currentPageStamps.map((stamp, index) => {
+            currentPageStamps.map((stamp) => {
               const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
               if (!config) return null
               return (
                 <StampOverlay
-                  key={`${currentPage}-${index}`}
+                  key={stamp.id}
                   stamp={stamp}
                   stampConfig={config}
                   canvasWidth={canvasSize.width}
                   canvasHeight={canvasSize.height}
                   pageIndex={currentPage}
-                  stampIndex={index}
                 />
               )
             })}

@@ -4,8 +4,76 @@
  */
 
 import { useStampStore } from '../stores/useStampStore'
-import { arrayBufferToBase64, base64ToUint8Array, generateId } from '../utils/file'
-import type { StampConfig, PageStamp, StampPosition } from '../types'
+import { buildStampedFilePath } from '../utils/file'
+import { toast } from './Toast'
+import { confirmDialog } from './ConfirmDialog'
+import type {
+  StampPosition,
+  CrossPageStampConfig,
+  CrossPageStampInput,
+  StampItem,
+} from '@shared/index'
+
+/** 从 store 状态解析出跨进程印章参数（普通章 + 骑缝章），供导出与批量共用 */
+export function resolveStampsForExport(): {
+  stamps: StampItem[]
+  crossPageStamps: CrossPageStampInput[]
+} {
+  const state = useStampStore.getState()
+  const { pageStamps, stampConfigs, crossPageStamps } = state
+  const stamps: StampItem[] = []
+
+  for (const stampsOfPage of Object.values(pageStamps)) {
+    for (const stamp of stampsOfPage) {
+      const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
+      if (config) {
+        stamps.push({ imageBase64: config.imageBase64, position: stamp.position })
+      }
+    }
+  }
+
+  // BUG-01：骑缝章配置一并转换为跨进程输入
+  const crossPageInputs: CrossPageStampInput[] = []
+  for (const cps of crossPageStamps) {
+    const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
+    if (config) {
+      crossPageInputs.push({
+        imageBase64: config.imageBase64,
+        side: cps.side,
+        heightPercent: cps.heightPercent,
+        topPercent: cps.topPercent,
+      })
+    }
+  }
+
+  return { stamps, crossPageStamps: crossPageInputs }
+}
+
+/** 把模板中的印章/骑缝章解析为跨进程参数（批量任务使用） */
+export function resolveTemplateForExport(template: {
+  stamps: Array<{ stampConfigId: string; position: StampPosition }>
+  crossPageStamps?: CrossPageStampConfig[]
+}): { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[] } {
+  const stampConfigs = useStampStore.getState().stampConfigs
+  const stamps: StampItem[] = []
+  for (const stamp of template.stamps) {
+    const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
+    if (config) stamps.push({ imageBase64: config.imageBase64, position: stamp.position })
+  }
+  const crossPageStamps: CrossPageStampInput[] = []
+  for (const cps of template.crossPageStamps || []) {
+    const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
+    if (config) {
+      crossPageStamps.push({
+        imageBase64: config.imageBase64,
+        side: cps.side,
+        heightPercent: cps.heightPercent,
+        topPercent: cps.topPercent,
+      })
+    }
+  }
+  return { stamps, crossPageStamps }
+}
 
 export function Toolbar() {
   const pdfFile = useStampStore((s) => s.pdfFile)
@@ -15,66 +83,57 @@ export function Toolbar() {
   const setZoom = useStampStore((s) => s.setZoom)
   const setPdfFile = useStampStore((s) => s.setPdfFile)
   const setPdfBuffer = useStampStore((s) => s.setPdfBuffer)
-  const reset = useStampStore((s) => s.reset)
-  const pageStamps = useStampStore((s) => s.pageStamps)
-  const pdfBuffer = useStampStore((s) => s.pdfBuffer)
-  const stampConfigs = useStampStore((s) => s.stampConfigs)
+  const resetWorkspace = useStampStore((s) => s.resetWorkspace)
 
-  /** 选择PDF文件 */
+  /** 选择PDF文件：使用主进程返回的真实 fileSize（BUG-12） */
   const handleSelectPdf = async () => {
     const filePaths = await window.electronAPI.selectPdf()
     if (filePaths && filePaths.length > 0) {
       try {
-        const { buffer, pageCount } = await window.electronAPI.readPdf(filePaths[0])
+        const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(filePaths[0])
         setPdfBuffer(buffer)
         setPdfFile({
           filePath: filePaths[0],
           fileName: filePaths[0].split(/[/\\]/).pop() || 'document.pdf',
           pageCount,
-          fileSize: 0,
+          fileSize,
         })
       } catch (err) {
         console.error('读取PDF失败:', err)
+        toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
       }
     }
   }
 
-  /** 导出盖章后的PDF */
+  /** 导出盖章后的PDF（BUG-01 骑缝章 / BUG-06 安全文件名 / BUG-14 Toast） */
   const handleExport = async () => {
     if (!pdfFile) return
 
-    // 收集所有印章
-    const allStamps: Array<{ imageBase64: string; position: StampPosition }> = []
-    for (const [pageIdx, stamps] of Object.entries(pageStamps)) {
-      for (const stamp of stamps) {
-        const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
-        if (config) {
-          allStamps.push({
-            imageBase64: config.imageBase64,
-            position: stamp.position,
-          })
-        }
-      }
-    }
+    const { stamps, crossPageStamps } = resolveStampsForExport()
 
-    if (allStamps.length === 0) {
-      alert('请先放置印章')
+    if (stamps.length === 0 && crossPageStamps.length === 0) {
+      toast.warning('请先放置印章或添加骑缝章')
       return
     }
 
     try {
-      // 传文件路径给主进程，避免ArrayBuffer跨IPC传输detach
+      // 传文件路径给主进程，避免 ArrayBuffer 跨 IPC 传输 detach
       const result = await window.electronAPI.stampPdf({
-        filePath: pdfFile!.filePath,
-        stamps: allStamps,
+        filePath: pdfFile.filePath,
+        stamps,
+        crossPageStamps,
       })
 
-      // 保存文件
-      const defaultName = pdfFile?.fileName?.replace('.pdf', '_盖章.pdf') || 'output.pdf'
-      await window.electronAPI.saveFile(result, defaultName)
+      // BUG-06：用 buildStampedFilePath 正确处理大写 .PDF 与路径含 .pdf 的情况
+      const stampedPath = buildStampedFilePath(pdfFile.filePath)
+      const defaultName = stampedPath.split(/[/\\]/).pop() || 'output.pdf'
+      const saved = await window.electronAPI.saveFile(result, defaultName)
+      if (saved) {
+        toast.success('导出成功：' + saved.split(/[/\\]/).pop())
+      }
     } catch (err) {
       console.error('导出失败:', err)
-      alert('导出失败: ' + (err instanceof Error ? err.message : '未知错误'))
+      toast.error('导出失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
   }
 
@@ -85,7 +144,23 @@ export function Toolbar() {
     if (success) {
       const templates = await window.electronAPI.listTemplates()
       useStampStore.getState().setTemplates(templates)
-      alert('模板保存成功')
+      toast.success('模板保存成功')
+    } else {
+      toast.error('模板保存失败')
+    }
+  }
+
+  /** BUG-04：重置工作区前二次确认，且只清 PDF/布局，保留印章库与模板 */
+  const handleReset = async () => {
+    const ok = await confirmDialog({
+      title: '重置工作区',
+      message: '将清空当前 PDF 与所有盖章布局，但保留印章库和已保存的模板。确定继续吗？',
+      confirmText: '重置',
+      danger: true,
+    })
+    if (ok) {
+      resetWorkspace()
+      toast.info('工作区已重置')
     }
   }
 
@@ -112,7 +187,7 @@ export function Toolbar() {
       {/* 中间: 文件信息 */}
       {pdfFile && (
         <div className="flex items-center gap-4 flex-1 justify-center">
-          <span className="text-sm text-gray-600 truncate max-w-48">
+          <span className="text-sm text-gray-600 truncate max-w-48" title={pdfFile.fileName}>
             {pdfFile.fileName}
           </span>
 
@@ -159,7 +234,7 @@ export function Toolbar() {
       )}
 
       {/* 右侧: 模板和重置 */}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 ml-auto">
         {pdfFile && (
           <>
             <button
@@ -169,9 +244,7 @@ export function Toolbar() {
               保存模板
             </button>
             <button
-              onClick={() => {
-                reset()
-              }}
+              onClick={handleReset}
               className="px-3 py-1.5 text-sm border border-red-300 text-red-600 rounded-md hover:bg-red-50 transition-colors"
             >
               重置

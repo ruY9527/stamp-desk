@@ -5,8 +5,16 @@
 
 import { useState, useEffect } from 'react'
 import { useStampStore } from '../stores/useStampStore'
-import { generateId } from '../utils/file'
-import type { BatchTask, StampPosition, PageStamp } from '../types'
+import { buildStampedFilePath, generateId } from '../utils/file'
+import { toast } from './Toast'
+import { resolveStampsForExport, resolveTemplateForExport } from './Toolbar'
+import type {
+  BatchTask,
+  StampPosition,
+  PageStamp,
+  CrossPageStampInput,
+  StampItem,
+} from '@shared/index'
 
 export function BatchPanel() {
   const batchTasks = useStampStore((s) => s.batchTasks)
@@ -42,8 +50,8 @@ export function BatchPanel() {
   }
 
   /** 将 PageStamp[] 转换为导出用的印章参数 */
-  const resolveStamps = (stamps: PageStamp[]): Array<{ imageBase64: string; position: StampPosition }> => {
-    const result: Array<{ imageBase64: string; position: StampPosition }> = []
+  const resolveStamps = (stamps: PageStamp[]): StampItem[] => {
+    const result: StampItem[] = []
     for (const stamp of stamps) {
       const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
       if (config) {
@@ -53,13 +61,16 @@ export function BatchPanel() {
     return result
   }
 
-  /** 获取当前页面的印章 */
-  const getCurrentPageStamps = (): Array<{ imageBase64: string; position: StampPosition }> => {
+  /** 从当前工作区取出印章 + 骑缝章（BUG-01） */
+  const getCurrentStamps = (): { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[] } => {
     const allStamps: PageStamp[] = Object.values(pageStamps).flat()
-    return resolveStamps(allStamps)
+    return {
+      stamps: resolveStamps(allStamps),
+      crossPageStamps: resolveStampsForExport().crossPageStamps,
+    }
   }
 
-  /** 添加批量任务(选择多个PDF) */
+  /** 添加批量任务(选择多个PDF)：BUG-09 改用 getPdfMeta，不传完整 Buffer */
   const handleAddTasks = async () => {
     const filePaths = await window.electronAPI.selectPdf()
     if (!filePaths) return
@@ -68,21 +79,23 @@ export function BatchPanel() {
 
     for (const filePath of filePaths) {
       try {
-        const { pageCount } = await window.electronAPI.readPdf(filePath)
+        // BUG-09：仅取轻量元数据，避免把完整 Buffer 跨进程传输造成 OOM
+        const { pageCount, fileSize } = await window.electronAPI.getPdfMeta(filePath)
         addBatchTask({
           id: generateId(),
           pdfFile: {
             filePath,
             fileName: filePath.split(/[/\\]/).pop() || 'document.pdf',
             pageCount,
-            fileSize: 0,
+            fileSize, // BUG-12：真实文件大小
           },
           status: 'pending',
           progress: 0,
           templateId: autoTemplateId,
         })
       } catch (err) {
-        console.error('读取PDF失败:', filePath, err)
+        console.error('读取PDF元数据失败:', filePath, err)
+        toast.error('读取 PDF 失败：' + (filePath.split(/[/\\]/).pop() || ''))
       }
     }
     setExpanded(true)
@@ -93,53 +106,75 @@ export function BatchPanel() {
     updateBatchTask(taskId, { templateId: templateId || undefined })
   }
 
-  /** 开始批量处理 */
+  /** 开始批量处理：BUG-01 骑缝章随任务传递 */
   const handleStartBatch = async () => {
     const pendingTasks = batchTasks.filter((t) => t.status === 'pending')
     if (pendingTasks.length === 0) return
 
-    // 检查每个任务是否有印章来源
-    const tasksWithStamps: Array<{
+    interface TaskWithStamps {
       taskId: string
       pdfPath: string
-      stamps: Array<{ imageBase64: string; position: StampPosition }>
+      stamps: StampItem[]
+      crossPageStamps?: CrossPageStampInput[]
       outputPath: string
-    }> = []
+    }
+    const tasksWithStamps: TaskWithStamps[] = []
 
     for (const task of pendingTasks) {
-      let stamps: Array<{ imageBase64: string; position: StampPosition }> = []
+      let stampSource: { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[] } = {
+        stamps: [],
+        crossPageStamps: [],
+      }
 
       if (task.templateId) {
-        // 从模板获取印章
+        // 从模板获取印章（含骑缝章）
         const tpl = templates.find((t) => t.id === task.templateId)
         if (tpl) {
-          stamps = resolveStamps(tpl.stamps)
+          stampSource = resolveTemplateForExport(tpl)
         }
       }
 
-      // 模板无印章时回退到当前页面印章
-      if (stamps.length === 0) {
-        stamps = getCurrentPageStamps()
+      // 模板无印章时回退到当前工作区印章
+      if (stampSource.stamps.length === 0 && stampSource.crossPageStamps.length === 0) {
+        stampSource = getCurrentStamps()
       }
 
-      if (stamps.length === 0) {
-        alert(`文件 "${task.pdfFile.fileName}" 没有可用的印章：请关联模板或在当前PDF上放置印章`)
+      if (stampSource.stamps.length === 0 && stampSource.crossPageStamps.length === 0) {
+        toast.warning(`文件 "${task.pdfFile.fileName}" 没有可用的印章：请关联模板或在当前PDF上放置印章`)
         return
       }
 
       tasksWithStamps.push({
         taskId: task.id,
         pdfPath: task.pdfFile.filePath,
-        stamps,
-        outputPath: task.pdfFile.filePath.replace('.pdf', '_盖章.pdf'),
+        stamps: stampSource.stamps,
+        crossPageStamps: stampSource.crossPageStamps,
+        // BUG-06：安全输出路径，避免大写 .PDF / 路径含 .pdf 时覆盖源文件
+        outputPath: buildStampedFilePath(task.pdfFile.filePath),
       })
     }
 
     setProcessing(true)
     try {
-      await window.electronAPI.batchProcess(tasksWithStamps)
+      const results = await window.electronAPI.batchProcess(tasksWithStamps)
+      // 用返回结果同步最终状态，避免进度事件丢失导致任务卡在 processing
+      for (const result of results) {
+        updateBatchTask(result.taskId, {
+          status: result.success ? 'completed' : 'failed',
+          progress: 100,
+          outputPath: result.outputPath,
+          error: result.error,
+        })
+        if (!result.success && result.error) {
+          toast.error(`处理失败：${result.error}`)
+        }
+      }
+      if (results.some((r) => r.success)) {
+        toast.success(`批量处理完成，成功 ${results.filter((r) => r.success).length} 个文件`)
+      }
     } catch (err) {
       console.error('批量处理失败:', err)
+      toast.error('批量处理失败：' + (err instanceof Error ? err.message : '未知错误'))
     } finally {
       setProcessing(false)
     }
@@ -167,7 +202,7 @@ export function BatchPanel() {
           <button
             onClick={(e) => {
               e.stopPropagation()
-              handleAddTasks()
+              void handleAddTasks()
             }}
             className="px-2 py-1 text-xs border rounded hover:bg-gray-50"
           >
@@ -178,7 +213,7 @@ export function BatchPanel() {
               <button
                 onClick={(e) => {
                   e.stopPropagation()
-                  handleStartBatch()
+                  void handleStartBatch()
                 }}
                 disabled={processing || pendingCount === 0}
                 className="px-2 py-1 text-xs bg-green-500 text-white rounded hover:bg-green-600 disabled:opacity-50"
@@ -250,7 +285,7 @@ export function BatchPanel() {
                 <button
                   onClick={(e) => {
                     e.stopPropagation()
-                    window.electronAPI.showItemInFolder(task.outputPath!)
+                    void window.electronAPI.showItemInFolder(task.outputPath!)
                   }}
                   className="text-xs text-green-600 hover:underline flex-shrink-0 max-w-48 truncate"
                   title={task.outputPath}
@@ -261,7 +296,7 @@ export function BatchPanel() {
                 <button
                   onClick={(e) => {
                     e.stopPropagation()
-                    alert(task.error || '未知错误')
+                    toast.error(task.error || '未知错误')
                   }}
                   className="text-xs text-red-500 hover:underline flex-shrink-0"
                   title={task.error}

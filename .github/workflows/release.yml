@@ -1,0 +1,192 @@
+# StampDesk 跨平台打包与发版：v* 标签自动发布，或手动按平台测试打包
+name: Release
+
+on:
+  push:
+    # 匹配 v1.0.0、v1.2.0-beta.1 等语义化版本标签
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: '要构建的平台（all=三目标全跑）'
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - win
+          - mac
+      create_release:
+        description: '是否同时创建 GitHub Release（默认关闭，避免手动测试误发正式版）'
+        required: false
+        default: false
+        type: boolean
+
+# 发布 Release 需要写权限
+permissions:
+  contents: write
+
+jobs:
+  # Job 1：昂贵的 Windows/macOS Runner 启动前，先在 Ubuntu 上快速校验
+  verify:
+    name: 前置校验（类型检查 + 版本一致性）
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: TypeScript 类型检查
+        run: npm run typecheck
+
+      # 仅在 Tag 触发时校验：package.json 版本必须与去掉 v 前缀的 Tag 完全一致
+      - name: 校验 Tag 与 package.json 版本一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "package.json version: $PKG_VERSION"
+          echo "tag version:          $TAG_VERSION"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::版本不一致：package.json 为 $PKG_VERSION，但 Tag 为 v$TAG_VERSION"
+            exit 1
+          fi
+          echo "版本一致，继续构建。"
+
+  # Job 2：多平台构建矩阵，单个目标失败不影响其他目标
+  build:
+    name: 构建 ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    # 手动触发时按 platform 过滤：all 跑全部，win/mac 只跑对应目标
+    # Tag 触发（非 workflow_dispatch）时三个目标全部运行
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == matrix.platform_group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win-x64
+            os: windows-latest
+            builder_args: --win --x64
+            platform_group: win
+          # macOS 统一用 macos-14 分别构建两种架构，避开已下线的 macos-13
+          - target: mac-arm64
+            os: macos-14
+            builder_args: --mac --arm64
+            platform_group: mac
+          - target: mac-x64
+            os: macos-14
+            builder_args: --mac --x64
+            platform_group: mac
+    env:
+      # 无签名证书时禁用自动搜索，避免 macOS 打包报错或卡住
+      CSC_IDENTITY_AUTO_DISCOVERY: false
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      # 缓存 Electron 二进制与 electron-builder 下载，显著加速后续构建
+      - name: 缓存 Electron 与 electron-builder
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/electron-cache
+            ${{ runner.temp }}/electron-builder-cache
+          key: ${{ runner.os }}-${{ matrix.target }}-electron-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-electron-
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: Vite 构建
+        run: npx vite build
+
+      # --publish never：矩阵并行打包绝不直接写 Release，避免竞态冲突
+      - name: electron-builder 打包
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+
+      # 仅上传安装包产物，排除 *-unpacked 等解压目录
+      - name: 上传安装包产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/*.blockmap
+            release/latest*.yml
+          if-no-files-found: error
+          retention-days: 14
+
+  # Job 3：汇总所有产物并统一发布（仅在 Tag 或显式要求时执行）
+  release:
+    name: 汇总产物并发布 Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # merge-multiple 把各 matrix 的 release-* Artifact 合并到同一目录
+      - name: 下载并汇总构建产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist-release
+          merge-multiple: true
+
+      # 注意：不能用 `sha256sum * > SHA256SUMS.txt`，重定向会先创建该文件，
+      # 导致通配符把 SHA256SUMS.txt 自身算进去（自引用）。这里显式跳过自身，
+      # 且用 bash glob 而非 GNU find 专有参数，保证跨平台可移植。
+      - name: 生成 SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist-release
+          for f in *; do
+            [ "$f" = "SHA256SUMS.txt" ] && continue
+            [ -f "$f" ] || continue
+            sha256sum "$f"
+          done > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # Tag 含 -alpha / -beta / -rc 时标记为预发布
+      - name: 识别预发布版本
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" == *-alpha* || "$TAG" == *-beta* || "$TAG" == *-rc* ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Tag=$TAG，预发布=$IS_PRERELEASE"
+
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          files: dist-release/*

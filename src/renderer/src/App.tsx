@@ -3,12 +3,14 @@
  * 整合所有子模块，提供完整的PDF盖章工作流
  */
 
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useStampStore } from './stores/useStampStore'
 import { Toolbar } from './components/Toolbar'
 import { PdfPreview } from './components/PdfPreview'
 import { StampPanel } from './components/StampPanel'
 import { BatchPanel } from './components/BatchPanel'
+import { ToastContainer } from './components/Toast'
+import { ConfirmDialogContainer } from './components/ConfirmDialog'
 
 /**
  * 应用主组件
@@ -17,6 +19,9 @@ import { BatchPanel } from './components/BatchPanel'
 export default function App() {
   const pdfFile = useStampStore((s) => s.pdfFile)
   const stampConfigs = useStampStore((s) => s.stampConfigs)
+  // BUG-05：用 ref 区分「初始化尚未加载」与「用户确实删空了印章库」
+  const stampsLoadedRef = useRef(false)
+  const [isDragging, setIsDragging] = useState(false)
 
   // 初始化时加载模板列表和印章库
   useEffect(() => {
@@ -28,21 +33,68 @@ export default function App() {
       }
     })
     window.electronAPI.loadStamps().then((stamps) => {
-      if (stamps && stamps.length > 0) {
-        useStampStore.getState().setStampConfigs(stamps)
-      }
+      // BUG-05：即使返回空数组也要标记已加载，且同步到 store
+      stampsLoadedRef.current = true
+      useStampStore.getState().setStampConfigs(stamps || [])
     })
   }, [])
 
-  // 印章库变化时自动保存
+  // 印章库变化时自动保存：仅在初始化加载完成后写入，避免空库被旧值覆盖
   useEffect(() => {
-    if (stampConfigs.length > 0) {
+    if (stampsLoadedRef.current) {
       window.electronAPI.saveStamps(stampConfigs)
     }
   }, [stampConfigs])
 
+  /** BUG-12：统一的 PDF 打开逻辑，使用主进程返回的真实 fileSize */
+  const openPdfFile = async (filePath: string, fileName?: string) => {
+    try {
+      const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(filePath)
+      useStampStore.getState().setPdfBuffer(buffer)
+      useStampStore.getState().setPdfFile({
+        filePath,
+        fileName: fileName || filePath.split(/[/\\]/).pop() || 'document.pdf',
+        pageCount,
+        fileSize, // BUG-12：使用真实字节数而非硬编码 0
+      })
+    } catch (err) {
+      console.error('读取PDF失败:', err)
+    }
+  }
+
+  /** BUG-12：拖拽替换已打开的 PDF —— 处理函数提升到主容器 */
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault()
+    setIsDragging(false)
+    const files = Array.from(e.dataTransfer.files)
+    const pdfFileEntry = files.find((f) => f.name.toLowerCase().endsWith('.pdf'))
+    if (pdfFileEntry) {
+      // Electron 33+ 需要使用 webUtils 获取文件路径
+      const filePath = window.electronAPI.getPathForFile(pdfFileEntry)
+      if (filePath) {
+        await openPdfFile(filePath, pdfFileEntry.name)
+      }
+    }
+  }
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault()
+    setIsDragging(true)
+  }
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    // 只有离开整个主容器时才取消高亮
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return
+    setIsDragging(false)
+  }
+
   return (
-    <div className="h-screen flex flex-col bg-gray-50">
+    <div
+      className="h-screen flex flex-col bg-gray-50 relative"
+      onDrop={handleDrop}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+    >
       {/* 顶部工具栏 */}
       <Toolbar />
 
@@ -50,11 +102,7 @@ export default function App() {
       <div className="flex-1 flex overflow-hidden">
         {/* 左侧: PDF预览区 */}
         <div className="flex-1 flex flex-col min-w-0">
-          {pdfFile ? (
-            <PdfPreview />
-          ) : (
-            <EmptyState />
-          )}
+          {pdfFile ? <PdfPreview /> : <EmptyState onOpen={openPdfFile} />}
         </div>
 
         {/* 右侧: 印章面板 */}
@@ -65,6 +113,19 @@ export default function App() {
 
       {/* 批量处理面板 (底部) */}
       <BatchPanel />
+
+      {/* BUG-12：拖拽高亮遮罩，覆盖整个窗口提示可替换 PDF */}
+      {isDragging && (
+        <div className="absolute inset-0 z-50 pointer-events-none flex items-center justify-center bg-blue-500/10 border-4 border-dashed border-blue-500">
+          <div className="bg-white/90 px-6 py-3 rounded-xl text-blue-600 font-semibold shadow-lg">
+            松开以打开 / 替换 PDF
+          </div>
+        </div>
+      )}
+
+      {/* BUG-14：非阻塞 UI 容器，替代原生 alert/confirm */}
+      <ToastContainer />
+      <ConfirmDialogContainer />
     </div>
   )
 }
@@ -72,59 +133,16 @@ export default function App() {
 /**
  * 空状态组件 - 未加载PDF时显示
  */
-function EmptyState() {
-  const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault()
-    const files = Array.from(e.dataTransfer.files)
-    const pdfFile = files.find((f) => f.name.endsWith('.pdf'))
-    if (pdfFile) {
-      // 通过Electron API获取文件路径 (Electron 33+ 需要使用 webUtils)
-      const filePath = window.electronAPI.getPathForFile(pdfFile)
-      if (filePath) {
-        try {
-          const { buffer, pageCount } = await window.electronAPI.readPdf(filePath)
-          useStampStore.getState().setPdfBuffer(buffer)
-          useStampStore.getState().setPdfFile({
-            filePath,
-            fileName: pdfFile.name,
-            pageCount,
-            fileSize: pdfFile.size,
-          })
-        } catch (err) {
-          console.error('读取PDF失败:', err)
-        }
-      }
-    }
-  }
-
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault()
-  }
-
+function EmptyState({ onOpen }: { onOpen: (filePath: string, fileName?: string) => Promise<void> }) {
   const handleClick = async () => {
     const filePaths = await window.electronAPI.selectPdf()
     if (filePaths && filePaths.length > 0) {
-      try {
-        const { buffer, pageCount } = await window.electronAPI.readPdf(filePaths[0])
-        useStampStore.getState().setPdfBuffer(buffer)
-        useStampStore.getState().setPdfFile({
-          filePath: filePaths[0],
-          fileName: filePaths[0].split(/[/\\]/).pop() || 'document.pdf',
-          pageCount,
-          fileSize: 0,
-        })
-      } catch (err) {
-        console.error('读取PDF失败:', err)
-      }
+      await onOpen(filePaths[0])
     }
   }
 
   return (
-    <div
-      className="flex-1 flex items-center justify-center"
-      onDrop={handleDrop}
-      onDragOver={handleDragOver}
-    >
+    <div className="flex-1 flex items-center justify-center">
       <div
         className="text-center p-12 border-2 border-dashed border-gray-300 rounded-2xl cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 transition-all max-w-md"
         onClick={handleClick}

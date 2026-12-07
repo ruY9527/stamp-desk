@@ -1,0 +1,45 @@
+# StampDesk 官网：仅在 docs/** 或本工作流变更、以及手动触发时部署 GitHub Pages
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/pages.yml'
+  # 支持在 Actions 页面手动触发
+  workflow_dispatch:
+
+# GitHub Pages 官方 Action 需要 write 权限
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时刻只保留一个 Pages 部署，不取消正在发布的版本
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: 构建并部署官网到 GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传官网静态产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: 部署到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

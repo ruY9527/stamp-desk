@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#DC2626">
+  <title>StampDesk — 本地离线 · 专业级 PDF 签章工作台</title>
+  <meta name="description" content="StampDesk 是一款 100% 本地离线的 PDF 自动盖章桌面应用，支持国标毫米级公章、骑缝章、关键字智能定位、批量自动化与 P12 数字签名。Windows 与 macOS 免费下载。">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="StampDesk">
+  <meta property="og:title" content="StampDesk — 本地离线 · 专业级 PDF 签章工作台">
+  <meta property="og:description" content="100% 本地离线的专业级 PDF 签章工作台：国标毫米级公章、骑缝章、关键字智能定位、批量自动化与 P12 数字签名。">
+  <meta property="og:image" content="assets/icon.png">
+  <meta property="og:url" content="https://ruy9527.github.io/stamp-desk/">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="apple-touch-icon" href="assets/icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="i18n.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- ===================== 顶部导航 ===================== -->
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="StampDesk home">
+        <img class="brand-icon" src="assets/icon.png" alt="StampDesk icon" width="34" height="34">
+        <span class="brand-name">StampDesk</span>
+      </a>
+
+      <nav class="nav-links" id="nav-links" aria-label="Primary navigation">
+        <a href="#features" data-i18n="nav.features">核心功能</a>
+        <a href="#showcase" data-i18n="nav.showcase">界面体验</a>
+        <a href="#workflow" data-i18n="nav.workflow">使用流程</a>
+        <a href="#download" data-i18n="nav.download">下载安装</a>
+        <a href="#faq" data-i18n="nav.faq">常见问题</a>
+      </nav>
+
+      <div class="header-actions">
+        <button class="icon-btn lang-btn" id="lang-toggle" type="button" aria-label="Switch to English" data-i18n-title="nav.langToEn" title="切换到简体中文">EN</button>
+        <button class="icon-btn" id="theme-toggle" type="button" data-i18n-aria="nav.themeToDark" data-i18n-title="nav.themeToDark" aria-label="切换到暗色模式" title="切换到暗色模式">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/ruY9527/stamp-desk" target="_blank" rel="noopener noreferrer" data-i18n-aria="nav.github" data-i18n-title="nav.github" aria-label="GitHub 仓库" title="GitHub 仓库">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>
+        </a>
+        <a class="btn btn-primary btn-sm header-download" href="#download" data-i18n="nav.downloadNow">立即下载</a>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" data-i18n-aria="nav.menu" aria-label="打开导航菜单" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ===================== 首屏 ===================== -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <a class="hero-badge" href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer">
+          <span class="badge-dot" aria-hidden="true"></span>
+          <span id="hero-badge" data-i18n="hero.badgeFallback">v1.0.0 · MIT 开源免费</span>
+        </a>
+        <h1 class="hero-title" data-i18n="hero.title">本地离线 · 专业级 PDF 签章工作台</h1>
+        <p class="hero-subtitle" data-i18n="hero.subtitle">100% 本地离线不上传文档，国标毫米级公章尺寸，骑缝章、关键字智能定位、批量自动化与 P12 数字签名，一体呈现。</p>
+        <p class="os-detected" id="os-detected" hidden></p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-lg" id="hero-download" href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3"/></svg>
+            <span data-i18n="hero.ctaDownload">免费下载</span>
+          </a>
+          <a class="btn btn-ghost btn-lg" href="#showcase" data-i18n="hero.ctaDemo">在线交互体验</a>
+          <a class="btn btn-ghost btn-lg" href="https://github.com/ruY9527/stamp-desk" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaSource">GitHub 源码</a>
+        </div>
+        <div class="trust-bar" aria-label="Trust highlights">
+          <span class="trust-item"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="hero.trust1">100% 本地离线 · 零文件上传</span></span>
+          <span class="trust-item"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg><span data-i18n="hero.trust2">MIT 开源免费</span></span>
+          <span class="trust-item"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span data-i18n="hero.trust3">Windows &amp; macOS 原生支持</span></span>
+          <span class="trust-item"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 3 3 21M3 3l18 18"/><circle cx="12" cy="12" r="9"/></svg><span data-i18n="hero.trust4">国标毫米级精准尺寸</span></span>
+        </div>
+      </div>
+      <div class="hero-glow" aria-hidden="true"></div>
+    </section>
+
+    <!-- ===================== 展示区 ===================== -->
+    <section class="section" id="showcase">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="showcase.title">看得见的体验，摸得到的细节</h2>
+          <p data-i18n="showcase.subtitle">无需安装即可在浏览器里体验盖章逻辑，也可以查看真实客户端界面截图。</p>
+        </div>
+
+        <div class="segmented" role="tablist" aria-label="Showcase tabs">
+          <button class="segment active" id="tab-demo" role="tab" aria-selected="true" aria-controls="panel-demo" type="button" data-i18n="showcase.tab.demo">交互模拟工作台</button>
+          <button class="segment" id="tab-gallery" role="tab" aria-selected="false" aria-controls="panel-gallery" type="button" data-i18n="showcase.tab.gallery">实机截图画廊</button>
+        </div>
+
+        <!-- Tab A：交互模拟工作台 -->
+        <div class="tab-panel active" id="panel-demo" role="tabpanel" aria-labelledby="tab-demo">
+          <div class="demo-shell">
+            <div class="demo-toolbar">
+              <div class="mode-switch" role="group" aria-label="Demo modes">
+                <button class="mode-btn active" type="button" data-mode="single" data-i18n="demo.mode.single">单页盖章</button>
+                <button class="mode-btn" type="button" data-mode="binding" data-i18n="demo.mode.binding">骑缝章预览</button>
+                <button class="mode-btn" type="button" data-mode="keyword" data-i18n="demo.mode.keyword">关键字自动定位</button>
+                <button class="mode-btn" type="button" data-mode="watermark" data-i18n="demo.mode.watermark">防伪水印</button>
+              </div>
+              <div class="readout" id="demo-readout" data-i18n="demo.readoutFormat" data-size="42 × 42" data-x="138" data-y="226">42 × 42 mm · X: 138mm Y: 226mm</div>
+            </div>
+
+            <div class="demo-body">
+              <aside class="demo-controls">
+                <h3 data-i18n="demo.panel.title">印章预设</h3>
+                <div class="stamp-presets" role="group" aria-label="Seal presets">
+                  <button class="preset active" type="button" data-preset="0">
+                    <span class="preset-preview preset-1" aria-hidden="true"><span class="seal-star">★</span></span>
+                    <span class="preset-meta"><strong data-i18n="demo.stamp.1">国标企业公章</strong><small>42 × 42 mm</small></span>
+                  </button>
+                  <button class="preset" type="button" data-preset="1">
+                    <span class="preset-preview preset-2" aria-hidden="true"><span class="seal-star">★</span></span>
+                    <span class="preset-meta"><strong data-i18n="demo.stamp.2">财务 / 合同专用章</strong><small>38 × 38 mm</small></span>
+                  </button>
+                  <button class="preset" type="button" data-preset="2">
+                    <span class="preset-preview preset-3" aria-hidden="true"><span class="seal-star">★</span></span>
+                    <span class="preset-meta"><strong data-i18n="demo.stamp.3">发票专用章</strong><small>40 × 30 mm</small></span>
+                  </button>
+                  <button class="preset" type="button" data-preset="3">
+                    <span class="preset-preview preset-4" aria-hidden="true">签</span>
+                    <span class="preset-meta"><strong data-i18n="demo.stamp.4">手写签名</strong><small>Signature</small></span>
+                  </button>
+                </div>
+
+                <h3 class="params-title" data-i18n="demo.panel.params">实时参数</h3>
+                <div class="slider-field">
+                  <label for="opacity-range"><span data-i18n="demo.opacity">透明度</span><output id="opacity-value">85%</output></label>
+                  <input type="range" id="opacity-range" min="30" max="100" value="85" step="1">
+                </div>
+                <div class="slider-field">
+                  <label for="rotation-range"><span data-i18n="demo.rotation">旋转角度</span><output id="rotation-value">0°</output></label>
+                  <input type="range" id="rotation-range" min="-45" max="45" value="0" step="1">
+                </div>
+                <div class="slider-field">
+                  <label for="size-range"><span data-i18n="demo.size">物理尺寸</span><output id="size-value">42 mm</output></label>
+                  <input type="range" id="size-range" min="20" max="50" value="42" step="1">
+                </div>
+                <button class="btn btn-ghost btn-block" id="reset-preset" type="button" data-i18n="demo.reset">恢复国标预设</button>
+              </aside>
+
+              <div class="demo-canvas-area">
+                <div class="demo-hint" id="demo-hint" data-i18n="demo.hint.single">在右侧合同页面点击落章，或拖动印章微调位置；靠近中线时会出现吸附参考线。</div>
+                <div class="paper-wrap" id="paper-wrap">
+                  <div class="paper" id="paper">
+                    <div class="watermark-layer" id="watermark-layer" aria-hidden="true"></div>
+                    <h3 class="paper-title" data-i18n="demo.canvas.docTitle">技术咨询与服务合同</h3>
+                    <p class="paper-no" data-i18n="demo.canvas.docNo">合同编号：SD-2026-00128</p>
+                    <p data-i18n="demo.canvas.line1">第一条 服务内容：乙方向甲方提供技术咨询、系统集成与运维支持服务，具体内容见附件一。</p>
+                    <p data-i18n="demo.canvas.line2">第二条 服务期限：本合同有效期自签署之日起十二个月，期满后双方可协商续签。</p>
+                    <p data-i18n="demo.canvas.line3">第三条 费用与结算：甲方应于每自然月结束后十个工作日内支付当月服务费用。</p>
+                    <p data-i18n="demo.canvas.line4">第四条 保密义务：双方对在履约过程中知悉的商业秘密与技术资料负有保密义务。</p>
+                    <p data-i18n="demo.canvas.footer">本合同一式两份，甲乙双方各执一份，具有同等法律效力。</p>
+                    <div class="signature-rows">
+                      <div class="sig-row"><span id="keyword-target" class="keyword-target" data-i18n="demo.canvas.party">甲方（盖章）：</span><span class="sig-tag" id="keyword-tag" hidden data-i18n="demo.keyword.tag">已定位关键词</span></div>
+                      <div class="sig-row"><span data-i18n="demo.canvas.partyB">乙方（盖章）：</span></div>
+                      <div class="sig-row"><span data-i18n="demo.canvas.date">签署日期：</span></div>
+                    </div>
+                    <div class="guide-line horizontal" id="guide-h" aria-hidden="true"></div>
+                    <div class="guide-line vertical" id="guide-v" aria-hidden="true"></div>
+                    <div class="demo-seal" id="demo-seal" tabindex="0" role="slider" aria-label="Seal position">
+                      <div class="seal-ink" id="seal-ink"><span class="seal-star">★</span></div>
+                    </div>
+                    <div class="binding-label" id="binding-label" hidden data-i18n="demo.binding.tag">跳过首尾页 · 均分第 2–5 页</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab B：实机截图画廊 -->
+        <div class="tab-panel" id="panel-gallery" role="tabpanel" aria-labelledby="tab-gallery" hidden>
+          <p class="gallery-hint" data-i18n="gallery.hint">以下为真实客户端截图预留槽位，将同名截图放入指定目录即可自动展示。</p>
+          <div class="gallery-grid" id="gallery-grid">
+            <article class="gallery-card" data-slot="1">
+              <div class="gallery-media">
+                <img class="gallery-img" src="assets/screenshots/01-workspace.png" alt="Main workspace screenshot" loading="lazy" hidden>
+                <div class="gallery-placeholder"><div class="placeholder-icon" aria-hidden="true">01</div><div class="placeholder-title" data-i18n="gallery.slot.1.title">主工作台与可视化盖章</div><div class="placeholder-desc" data-i18n="gallery.slot.1.desc">三栏式布局、拖拽落章、毫米级坐标与对齐参考线，亮色 / 暗色双主题。</div></div>
+              </div>
+              <div class="gallery-card-foot"><span class="gallery-path"><span data-i18n="gallery.path">放置路径</span>: <code>assets/screenshots/01-workspace.png</code></span><span class="gallery-res" data-i18n="gallery.resolution">推荐分辨率 1600 × 1000</span></div>
+            </article>
+            <article class="gallery-card" data-slot="2">
+              <div class="gallery-media">
+                <img class="gallery-img" src="assets/screenshots/02-stamp-studio.png" alt="Stamp studio screenshot" loading="lazy" hidden>
+                <div class="gallery-placeholder"><div class="placeholder-icon" aria-hidden="true">02</div><div class="placeholder-title" data-i18n="gallery.slot.2.title">实拍印章抠图与电子章生成器</div><div class="placeholder-desc" data-i18n="gallery.slot.2.desc">红章 / 蓝章智能去白底，圆章 / 椭圆章 / 方章一键生成与做旧纹理。</div></div>
+              </div>
+              <div class="gallery-card-foot"><span class="gallery-path"><span data-i18n="gallery.path">放置路径</span>: <code>assets/screenshots/02-stamp-studio.png</code></span><span class="gallery-res" data-i18n="gallery.resolution">推荐分辨率 1600 × 1000</span></div>
+            </article>
+            <article class="gallery-card" data-slot="3">
+              <div class="gallery-media">
+                <img class="gallery-img" src="assets/screenshots/03-batch-watch.png" alt="Batch and watch folder screenshot" loading="lazy" hidden>
+                <div class="gallery-placeholder"><div class="placeholder-icon" aria-hidden="true">03</div><div class="placeholder-title" data-i18n="gallery.slot.3.title">批量处理模板与热文件夹监控</div><div class="placeholder-desc" data-i18n="gallery.slot.3.desc">多文件批量导入、独立模板绑定、并发控制与 Watch Folder 无人值守。</div></div>
+              </div>
+              <div class="gallery-card-foot"><span class="gallery-path"><span data-i18n="gallery.path">放置路径</span>: <code>assets/screenshots/03-batch-watch.png</code></span><span class="gallery-res" data-i18n="gallery.resolution">推荐分辨率 1600 × 1000</span></div>
+            </article>
+            <article class="gallery-card" data-slot="4">
+              <div class="gallery-media">
+                <img class="gallery-img" src="assets/screenshots/04-export-sign.png" alt="Export and signing screenshot" loading="lazy" hidden>
+                <div class="gallery-placeholder"><div class="placeholder-icon" aria-hidden="true">04</div><div class="placeholder-title" data-i18n="gallery.slot.4.title">防篡改扁平化导出与 P12 签名</div><div class="placeholder-desc" data-i18n="gallery.slot.4.desc">高 DPI 栅格化扁平导出，叠加 PKCS#12 数字证书签名与完整性保护。</div></div>
+              </div>
+              <div class="gallery-card-foot"><span class="gallery-path"><span data-i18n="gallery.path">放置路径</span>: <code>assets/screenshots/04-export-sign.png</code></span><span class="gallery-res" data-i18n="gallery.resolution">推荐分辨率 1600 × 1000</span></div>
+            </article>
+          </div>
+          <button class="btn btn-ghost back-demo" id="back-to-demo" type="button" data-i18n="gallery.backToDemo">返回交互模拟工作台</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 核心功能 ===================== -->
+    <section class="section section-muted" id="features">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="features.title">为真实办公场景而生的十六项能力</h2>
+          <p data-i18n="features.subtitle">从精准签章到无人值守自动化，StampDesk 覆盖合同、财务、法务日常处理的每一个环节。</p>
+        </div>
+        <div class="bento-grid">
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="3"/></svg></div>
+            <h3 data-i18n="features.core.title">精准签章与智能定位</h3>
+            <p data-i18n="features.core.desc">以 PDF 物理坐标为准，把每一次落章都放在毫米级准确的位置。</p>
+            <ul><li data-i18n="features.core.i1">物理毫米尺寸精准控制（42 / 40 / 38 / 20mm 国标预设，误差 &lt; 0.2mm）</li><li data-i18n="features.core.i2">增强骑缝章：全部页 / 跳过首页 / 跳过首尾页 / 自定义区间，支持透明度与拖拽定位</li><li data-i18n="features.core.i3">智能定位规则：末页 / 倒数第 N 页 / 奇偶页，支持关键字与正则自动定位</li><li data-i18n="features.core.i4">高级画布编辑：自由旋转、透明度、对齐参考线、Undo / Redo 与全套快捷键</li></ul>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg></div>
+            <h3 data-i18n="features.studio.title">内置印章工作室</h3>
+            <p data-i18n="features.studio.desc">不需要 Photoshop，拍照、抠图、制章、签名都在应用内完成。</p>
+            <ul><li data-i18n="features.studio.i1">实拍印章智能抠图去白底（红章 / 蓝章 / 通用阈值），手机拍照秒变高清透明章</li><li data-i18n="features.studio.i2">内置电子印章生成器：圆章 / 椭圆章 / 方章，附仿真做旧纹理</li><li data-i18n="features.studio.i3">扩展签章类型：手写电子签名板、动态日期章、斜向平铺文字水印</li><li data-i18n="features.studio.i4">印章库分类管理：重命名、标签过滤、搜索、本地数据导入导出</li></ul>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 17.5h7M17.5 14v7"/></svg></div>
+            <h3 data-i18n="features.batch.title">批量与无人值守自动化</h3>
+            <p data-i18n="features.batch.desc">把重复的盖章工作交给机器，一次配置，长期自动出件。</p>
+            <ul><li data-i18n="features.batch.i1">多文件与文件夹递归批量导入，单文件独立绑定模板或默认模板自动关联</li><li data-i18n="features.batch.i2">灵活输出策略：自定义目录、命名模板、重名覆盖 / 重命名冲突处理</li><li data-i18n="features.batch.i3">批量任务控制：并发控制、随时中止、失败一键重试、导出 CSV 处理报告</li><li data-i18n="features.batch.i4">Watch Folder 热文件夹监控：监听目录，新落入 PDF 自动套用模板盖章</li></ul>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+            <h3 data-i18n="features.security.title">合规安全与专业导出</h3>
+            <p data-i18n="features.security.desc">文档不离本机，导出结果既专业又难以被篡改剥离。</p>
+            <ul><li data-i18n="features.security.i1">100% 本地离线运行，合同文档与印章资产永不离开本机</li><li data-i18n="features.security.i2">防篡改扁平化导出：高 DPI 栅格化合并图层，防止印章在第三方编辑器中被选中剥离</li><li data-i18n="features.security.i3">PKCS#12（.p12 / .pfx）数字证书签名与文档完整性保护</li><li data-i18n="features.security.i4">缩略图侧边栏导航、页码直达、适应宽 / 高缩放与明暗双主题</li></ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 使用流程 ===================== -->
+    <section class="section" id="workflow">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="workflow.title">三步完成一次专业签章</h2>
+          <p data-i18n="workflow.subtitle">从准备印章到批量出件，流程清晰，无需学习成本。</p>
+        </div>
+        <div class="workflow-grid">
+          <article class="step-card"><span class="step-tag" data-i18n="workflow.step1.tag">STEP 01</span><h3 data-i18n="workflow.step1.title">准备印章</h3><p data-i18n="workflow.step1.desc">导入透明 PNG、对实拍公章一键去白底，或使用内置生成器快速制作。</p></article>
+          <article class="step-card"><span class="step-tag" data-i18n="workflow.step2.tag">STEP 02</span><h3 data-i18n="workflow.step2.title">设定规则</h3><p data-i18n="workflow.step2.desc">拖拽落章并套用国标毫米尺寸，按需配置骑缝章与关键字锚点，存为模板。</p></article>
+          <article class="step-card"><span class="step-tag" data-i18n="workflow.step3.tag">STEP 03</span><h3 data-i18n="workflow.step3.title">批量出件</h3><p data-i18n="workflow.step3.desc">一键批量盖章或开启热文件夹自动处理，按需勾选防篡改扁平化或 P12 签名导出。</p></article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 下载 ===================== -->
+    <section class="section section-muted" id="download">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="download.title">下载 StampDesk</h2>
+          <p data-i18n="download.subtitle">选择与你的设备匹配的版本。所有版本均来自 GitHub Releases，可核验 SHA256 校验值。</p>
+        </div>
+        <p class="download-status" id="download-status" role="status" data-i18n="download.status.loading">正在获取最新版本…</p>
+        <div class="download-grid">
+          <article class="download-card" data-asset="win">
+            <div class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor"><path d="M2 3.5 11 2v9.5H2V3.5zm0 10h9V21l-9-1.3V13.5zm10-11L22 1v10.5H12V2.5zm0 11h10v8.4L12 21v-8.5z"/></svg></div>
+            <h3 data-i18n="download.win.title">Windows (x64)</h3>
+            <p data-i18n="download.win.desc">绿色便携版 · Windows 10 / 11 (64-bit)</p>
+            <a class="btn btn-primary btn-block download-btn" data-i18n="download.button" href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer">下载安装包</a>
+            <span class="asset-size" data-size-for="win"></span>
+          </article>
+          <article class="download-card" data-asset="macArm">
+            <div class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor"><path d="M16.4 12.6c0-2.5 2-3.7 2.1-3.8-1.1-1.7-2.9-1.9-3.6-1.9-1.5-.2-3 .9-3.7.9-.8 0-1.9-.9-3.1-.9-1.6 0-3.1.9-3.9 2.3-1.7 2.9-.4 7.2 1.2 9.5.8 1.1 1.7 2.4 3 2.3 1.2 0 1.6-.8 3.1-.8 1.4 0 1.8.8 3.1.7 1.3 0 2.1-1.1 2.9-2.3.9-1.3 1.3-2.6 1.3-2.7-.1 0-2.4-.9-2.4-3.3zM14.1 4.9c.7-.8 1.1-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg></div>
+            <h3 data-i18n="download.macArm.title">macOS (Apple Silicon)</h3>
+            <p data-i18n="download.macArm.desc">macOS 10.15+ · M1 / M2 / M3 / M4</p>
+            <a class="btn btn-primary btn-block download-btn" data-i18n="download.button" href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer">下载安装包</a>
+            <span class="asset-size" data-size-for="macArm"></span>
+          </article>
+          <article class="download-card" data-asset="macIntel">
+            <div class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor"><path d="M16.4 12.6c0-2.5 2-3.7 2.1-3.8-1.1-1.7-2.9-1.9-3.6-1.9-1.5-.2-3 .9-3.7.9-.8 0-1.9-.9-3.1-.9-1.6 0-3.1.9-3.9 2.3-1.7 2.9-.4 7.2 1.2 9.5.8 1.1 1.7 2.4 3 2.3 1.2 0 1.6-.8 3.1-.8 1.4 0 1.8.8 3.1.7 1.3 0 2.1-1.1 2.9-2.3.9-1.3 1.3-2.6 1.3-2.7-.1 0-2.4-.9-2.4-3.3zM14.1 4.9c.7-.8 1.1-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg></div>
+            <h3 data-i18n="download.macIntel.title">macOS (Intel)</h3>
+            <p data-i18n="download.macIntel.desc">macOS 10.15+ · Intel 处理器</p>
+            <a class="btn btn-primary btn-block download-btn" data-i18n="download.button" href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer">下载安装包</a>
+            <span class="asset-size" data-size-for="macIntel"></span>
+          </article>
+        </div>
+        <div class="checksum-row">
+          <a id="checksum-link" href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer" data-i18n="download.checksum">SHA256SUMS.txt 校验文件</a>
+        </div>
+        <details class="source-details">
+          <summary data-i18n="download.source.title">开发者：从源码构建</summary>
+          <p data-i18n="download.source.desc">需要 Node.js 20 及以上环境。展开下方命令，点击即可一键复制。</p>
+          <div class="code-row"><code>git clone https://github.com/ruY9527/stamp-desk.git</code><button class="copy-btn" type="button" data-copy="git clone https://github.com/ruY9527/stamp-desk.git" data-i18n="download.copy">复制</button></div>
+          <div class="code-row"><code>npm install</code><button class="copy-btn" type="button" data-copy="npm install" data-i18n="download.copy">复制</button></div>
+          <div class="code-row"><code>npm run dev</code><button class="copy-btn" type="button" data-copy="npm run dev" data-i18n="download.copy">复制</button></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ===================== FAQ ===================== -->
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="faq.title">常见问题</h2>
+          <p data-i18n="faq.subtitle">关于隐私、精度、macOS 打开方式与签名导出的高频疑问。</p>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item"><summary data-i18n="faq.q1">文档和公章会上传到云端吗？</summary><div class="faq-body" data-i18n="faq.a1">不会。所有 PDF 渲染、图像处理与数字签名均在本机离线完成， StampDesk 没有任何云端上传通道，你的合同与印章资产始终留在本地。</div></details>
+          <details class="faq-item"><summary data-i18n="faq.q2">打印出来的印章尺寸准确吗？</summary><div class="faq-body" data-i18n="faq.a2">准确。软件基于 PDF 物理坐标「1 inch = 72 pt = 25.4 mm」换算，内置 42 / 40 / 38 / 20mm 国标预设，A4 实测误差小于 0.2mm。</div></details>
+          <details class="faq-item"><summary data-i18n="faq.q3">macOS 打开时提示「已损坏」或「无法验证开发者」怎么办？</summary><div class="faq-body faq-body-mixed"><span data-i18n-html="faq.a3Html">开源项目暂未购买 Apple 付费公证签名。在终端执行 <code>xattr -cr /Applications/StampDesk.app</code> 后即可正常打开，右侧按钮可一键复制该命令。</span><button class="copy-btn" type="button" data-copy="xattr -cr /Applications/StampDesk.app" data-i18n="download.copy">复制</button></div></details>
+          <details class="faq-item"><summary data-i18n="faq.q4">支持哪些证书与导出防篡改方式？</summary><div class="faq-body" data-i18n="faq.a4">支持高 DPI 扁平化栅格导出，防止印章在第三方编辑器中被单独选中剥离；同时支持标准 .p12 / .pfx（PKCS#12）数字证书签名与文档完整性保护。</div></details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================== 页脚 ===================== -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <a class="brand" href="#top"><img class="brand-icon" src="assets/icon.png" alt="StampDesk icon" width="32" height="32"><span class="brand-name">StampDesk</span></a>
+        <p data-i18n="footer.desc">StampDesk 是一款本地离线、开源免费的 PDF 自动盖章桌面应用，让专业签章变得简单、精准、安全。</p>
+      </div>
+      <div class="footer-links">
+        <h3 data-i18n="footer.links">快捷链接</h3>
+        <a href="https://github.com/ruY9527/stamp-desk" target="_blank" rel="noopener noreferrer" data-i18n="footer.github">GitHub 仓库</a>
+        <a href="https://github.com/ruY9527/stamp-desk/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">Releases</a>
+        <a href="https://github.com/ruY9527/stamp-desk/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.issues">Issues 反馈</a>
+        <a href="https://github.com/ruY9527/stamp-desk/blob/main/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.contribute">贡献指南</a>
+      </div>
+    </div>
+    <div class="container footer-bottom"><span data-i18n="footer.copyright">© 2026 StampDesk · Open Source under MIT License</span></div>
+  </footer>
+
+  <!-- Lightbox 灯箱 -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview" hidden>
+    <button class="lightbox-close" id="lightbox-close" type="button" data-i18n-aria="gallery.lightbox.close" aria-label="关闭预览">&times;</button>
+    <button class="lightbox-nav prev" id="lightbox-prev" type="button" data-i18n-aria="gallery.lightbox.prev" aria-label="上一张">&#8249;</button>
+    <img class="lightbox-img" id="lightbox-img" src="" alt="Screenshot preview">
+    <button class="lightbox-nav next" id="lightbox-next" type="button" data-i18n-aria="gallery.lightbox.next" aria-label="下一张">&#8250;</button>
+    <div class="lightbox-counter" id="lightbox-counter"></div>
+  </div>
+</body>
+</html>

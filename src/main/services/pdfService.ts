@@ -11,7 +11,17 @@
  */
 
 import { nativeImage } from 'electron'
+import fs from 'fs'
+import path from 'path'
 import { PDFDocument, PDFImage, PDFPage, degrees } from 'pdf-lib'
+// 【FEAT-01/16】复用 src/core 纯函数：骑缝章区间解析、旋转中心数学（单测共用）
+import { resolveCrossPageIndices } from '../../core/pdfMath'
+import type { CrossPageRangeInput } from '../../core/pdfMath'
+// 【FEAT-12/13】扁平化与水印类型
+import type { WatermarkConfig, FlattenPage } from '../../types'
+// 【FEAT-08/09】复用输出策略纯函数：文件名模板 / 冲突策略
+import { buildOutputPath, resolveConflictPath } from '../../core/batchOutput'
+import type { BatchOutputOptions } from '../../core/batchOutput'
 
 /** 普通印章绘制项 */
 export interface StampDrawItem {
@@ -27,12 +37,20 @@ export interface StampDrawItem {
   }
 }
 
-/** 骑缝章绘制项 */
+/** 骑缝章绘制项【FEAT-01：补页码范围与透明度】 */
 export interface CrossPageDrawItem {
   imageBase64: string
   side: 'left' | 'right'
   heightPercent: number
   topPercent: number
+  /** 透明度（0.1-1，默认 1） */
+  opacity?: number
+  /** 页码范围模式 */
+  pageRangeMode?: 'all' | 'skipFirst' | 'skipFirstAndLast' | 'custom'
+  /** 自定义起始页（0 基，闭区间） */
+  startPage?: number
+  /** 自定义结束页（0 基，闭区间） */
+  endPage?: number
 }
 
 /** 加载后的图片描述 */
@@ -287,6 +305,16 @@ async function applyCrossPageStamps(
   const pageCount = pages.length
 
   for (const cps of crossPageStamps) {
+    // 【FEAT-01】按页码范围解析目标页（0 基）；N<1 时整枚骑缝章跳过
+    const rangeInput: CrossPageRangeInput = {
+      pageRangeMode: cps.pageRangeMode,
+      startPage: cps.startPage,
+      endPage: cps.endPage,
+    }
+    const targetIndices = resolveCrossPageIndices(pageCount, rangeInput)
+    if (targetIndices.length < 1) continue
+    const sliceCount = targetIndices.length
+
     const bytes = Buffer.from(cps.imageBase64, 'base64')
     const nativeImg = nativeImage.createFromBuffer(bytes)
     if (nativeImg.isEmpty()) {
@@ -299,29 +327,33 @@ async function applyCrossPageStamps(
       throw new Error('骑缝章图片尺寸无效')
     }
 
-    // 预生成每页切片，避免重复 crop
+    // 预生成每个目标页切片，避免重复 crop。
+    // 【FEAT-01】切片按"目标页数量"均分，而非全部页数：
+    // 例如 10 页文档选"跳过首尾"→8 个目标页，整章均分 8 份恰好拼成完整印章。
     const slicePngs: Array<{ png: Buffer; sliceW: number }> = []
-    if (pageCount < 2) {
-      // 单页退化：整张图贴边
+    if (sliceCount < 2) {
+      // 单目标页退化：整张图贴边
       slicePngs.push({ png: nativeImg.toPNG(), sliceW: imgW })
     } else {
-      for (let i = 0; i < pageCount; i++) {
-        const sliceX = Math.floor((i * imgW) / pageCount)
-        const nextX = Math.floor(((i + 1) * imgW) / pageCount)
+      for (let i = 0; i < sliceCount; i++) {
+        const sliceX = Math.floor((i * imgW) / sliceCount)
+        const nextX = Math.floor(((i + 1) * imgW) / sliceCount)
         const sliceW = Math.max(1, nextX - sliceX)
         const croppedPng = nativeImg.crop({ x: sliceX, y: 0, width: sliceW, height: imgH }).toPNG()
         slicePngs.push({ png: croppedPng, sliceW })
       }
     }
 
-    // 逐页绘制对应切片
-    for (let i = 0; i < pageCount; i++) {
-      const page = pages[i]
+    // 【FEAT-01】逐目标页绘制对应切片，透明度透传
+    const opacity = cps.opacity ?? 1
+    for (let j = 0; j < targetIndices.length; j++) {
+      const pageIndex = targetIndices[j]
+      const page = pages[pageIndex]
       if (!page) continue
       // 【BUG-08】骑缝章贴"视觉页面"左右边缘；带 /Rotate 时用统一映射回
       // MediaBox，保证导出与 pdf.js 预览的贴边位置一致。无旋转时等价于原公式。
       const { width: pageWidth, height: pageHeight } = getVisualPageSize(page)
-      const slice = slicePngs[i]
+      const slice = slicePngs[j]
       const stampHeightPt = cps.heightPercent * pageHeight
       // 总宽度按原图宽高比推算，再按切片占比缩放
       const totalWidthPt = stampHeightPt * (imgW / imgH)
@@ -340,7 +372,7 @@ async function applyCrossPageStamps(
       )
 
       const pdfImage = await ctx.pdfDoc.embedPng(slice.png)
-      page.drawImage(pdfImage, { ...drawParams })
+      page.drawImage(pdfImage, { ...drawParams, opacity })
     }
   }
 }
@@ -391,6 +423,42 @@ async function applyCrossPageStampsCached(
   await applyCrossPageStamps(ctx, pages, crossPageStamps)
 }
 
+/**
+ * 【FEAT-13】平铺文字水印
+ * 中文 PNG 已由渲染进程 Canvas 渲染（tileImageBase64，已含旋转），
+ * 主进程只负责按 gapX/gapY 网格在每页 drawImage（PDFImage 只 embed 一次以省体积）。
+ */
+async function applyWatermark(
+  ctx: PdfWorkContext,
+  pages: ReturnType<PDFDocument['getPages']>,
+  watermark: WatermarkConfig
+): Promise<void> {
+  if (!watermark.enabled || !watermark.tileImageBase64 || !watermark.text) return
+  const { pdfImage, info } = await getEmbeddedImage(ctx, watermark.tileImageBase64)
+  const tileW = info.width || 200
+  const tileH = info.height || 80
+  // 间距不应小于图片本身，否则水印块重叠成一团
+  const gapX = Math.max(tileW, watermark.gapX)
+  const gapY = Math.max(tileH, watermark.gapY)
+
+  for (const page of pages) {
+    const { width: vw, height: vh } = getVisualPageSize(page)
+    // 从负间距起铺，保证页面四角与 /Rotate 页也有覆盖
+    for (let y = -gapY; y < vh + gapY; y += gapY) {
+      for (let x = -gapX; x < vw + gapX; x += gapX) {
+        const drawParams = visualRectToDrawParams(
+          { xLeft: x, yTop: y, width: tileW, height: tileH, rotation: 0 },
+          page
+        )
+        page.drawImage(pdfImage, {
+          ...drawParams,
+          opacity: watermark.opacity ?? 0.15,
+        })
+      }
+    }
+  }
+}
+
 /** 盖章结果 */
 export interface StampResult {
   pdfBytes: Uint8Array
@@ -405,7 +473,8 @@ export interface StampResult {
 export async function stampPdfFile(
   filePath: string,
   stamps: StampDrawItem[],
-  crossPageStamps: CrossPageDrawItem[] = []
+  crossPageStamps: CrossPageDrawItem[] = [],
+  watermark?: WatermarkConfig
 ): Promise<Uint8Array> {
   const { readFile } = await import('fs/promises')
   const buffer = await readFile(filePath)
@@ -415,7 +484,35 @@ export async function stampPdfFile(
 
   await applyStamps(ctx, pages, stamps)
   await applyCrossPageStampsCached(ctx, pages, crossPageStamps)
+  // 【FEAT-13】平铺水印（中文 PNG 由渲染进程生成，主进程网格平铺）
+  if (watermark) await applyWatermark(ctx, pages, watermark)
 
+  return pdfDoc.save()
+}
+
+/**
+ * 【FEAT-12】扁平化 PDF：把逐页栅格化图片按原始页面物理尺寸铺满合成新 PDF。
+ * 印章与正文文字合并为单层图像，导出后文字不可选、不可复制。
+ * 每页图片按 widthPt/heightPt（pt）建立同等尺寸页面，保证物理尺寸不变。
+ */
+export async function createFlattenedPdf(
+  pages: FlattenPage[],
+  options?: { dpi?: 150 | 200 | 300 }
+): Promise<Uint8Array> {
+  if (pages.length === 0) throw new Error('扁平化失败：没有可处理的页面')
+  const pdfDoc = await PDFDocument.create()
+  //  dpi 仅作为元数据标注（图片已由渲染进程按 DPI 渲染），不参与尺寸换算
+  void options?.dpi
+  for (const page of pages) {
+    const bytes = Buffer.from(page.imageBase64, 'base64')
+    const image = page.mimeType === 'image/jpeg'
+      ? await pdfDoc.embedJpg(bytes)
+      : await pdfDoc.embedPng(bytes)
+    const widthPt = page.widthPt > 0 ? page.widthPt : 595.28
+    const heightPt = page.heightPt > 0 ? page.heightPt : 841.89
+    const pdfPage = pdfDoc.addPage([widthPt, heightPt])
+    pdfPage.drawImage(image, { x: 0, y: 0, width: widthPt, height: heightPt })
+  }
   return pdfDoc.save()
 }
 
@@ -454,42 +551,156 @@ export interface BatchParams {
   outputPath: string
 }
 
+/** 【FEAT-09】批量处理增强选项 */
+export interface BatchProcessOptions {
+  /** 【FEAT-08】输出策略（含文件名模板/目录/冲突处理）；无则用每个任务的 outputPath */
+  outputOptions?: BatchOutputOptions
+  /** 【FEAT-09】并发度 1-4，默认 2 */
+  concurrency?: number
+  /** 【FEAT-09】查询是否已取消的回调 */
+  isCancelled?: () => boolean
+}
+
+/** 批量单项结果（含 FEAT-09 耗时与页数，以及跳过标记） */
+export interface BatchOneResult {
+  taskId: string
+  success: boolean
+  outputPath?: string
+  error?: string
+  durationMs?: number
+  pageCount?: number
+  skipped?: boolean
+}
+
+/** 【FEAT-09】模块级取消标志：由 IPC cancel-batch 置位 */
+let batchCancelled = false
+export function requestBatchCancel(): void {
+  batchCancelled = true
+}
+export function resetBatchCancel(): void {
+  batchCancelled = false
+}
+export function isBatchCancelled(): boolean {
+  return batchCancelled
+}
+
+/** 处理单个批量任务（供串行与并发池共用） */
+async function runOneBatchTask(
+  task: BatchParamsEnhanced,
+  report: (taskId: string, progress: number, status: 'processing' | 'completed' | 'failed', extra?: { outputPath?: string; error?: string }) => void
+): Promise<BatchOneResult> {
+  const start = Date.now()
+  try {
+    report(task.taskId, 0, 'processing')
+
+    // 【FEAT-08】按输出策略重算输出路径（含文件名模板、目录、冲突策略）
+    let outputPath = task.outputPath
+    if (task.outputOptions) {
+      const desired = buildOutputPath(task.pdfPath, task.outputOptions, task.index ?? 0)
+      const resolved = resolveConflictPath(desired, task.outputOptions.conflictStrategy, (p) => {
+        try { return fs.existsSync(p) } catch { return false }
+      })
+      if (resolved === null) {
+        // skip 策略：同名文件已存在，直接标记完成并注明跳过
+        report(task.taskId, 100, 'completed', { outputPath: desired })
+        return {
+          taskId: task.taskId,
+          success: true,
+          outputPath: desired,
+          durationMs: 0,
+          skipped: true,
+        }
+      }
+      outputPath = resolved
+    }
+
+    const buffer = await fs.promises.readFile(task.pdfPath)
+    const pdfDoc = await loadPdfDocument(buffer)
+    const pageCount = pdfDoc.getPageCount()
+    // 每个 pdfDoc 独立缓存，同一印章多页复用同一 PDFImage【BUG-09】
+    const ctx: PdfWorkContext = { pdfDoc, imageCache: new Map() }
+    const pages = pdfDoc.getPages()
+
+    await applyStamps(ctx, pages, task.stamps)
+    await applyCrossPageStampsCached(ctx, pages, task.crossPageStamps || [])
+
+    const pdfBytes = await pdfDoc.save()
+    await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
+    await fs.promises.writeFile(outputPath, pdfBytes)
+
+    const durationMs = Date.now() - start
+    report(task.taskId, 100, 'completed', { outputPath })
+    return { taskId: task.taskId, success: true, outputPath, durationMs, pageCount }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '未知错误'
+    report(task.taskId, 0, 'failed', { error: message })
+    return { taskId: task.taskId, success: false, error: message, durationMs: Date.now() - start }
+  }
+}
+
+/** BatchParams 扩展：输出策略 + 任务序号（模板 {index}） */
+export interface BatchParamsEnhanced extends BatchParams {
+  outputOptions?: BatchOutputOptions
+  index?: number
+}
+
 /**
- * 批量处理入口：逐任务写入 PDF 并报告进度
- * @param tasks 任务列表
+ * 批量处理入口（FEAT-09 增强）：
+ * - 可配置并发度（1-4，默认 2），轻量 Promise 池调度；
+ * - 每个任务间隙检查取消标志，取消后未开始任务标记为 cancelled；
+ * - 支持 FEAT-08 输出策略（文件名模板 / 目录 / 冲突处理）与耗时统计。
+ * @param tasks 任务列表（BatchParamsEnhanced，可含 outputOptions/index）
  * @param report 进度回调
+ * @param options 批量增强选项（并发度、取消查询）
  */
 export async function batchProcess(
-  tasks: BatchParams[],
-  report: (taskId: string, progress: number, status: 'processing' | 'completed' | 'failed', extra?: { outputPath?: string; error?: string }) => void
-): Promise<Array<{ taskId: string; success: boolean; outputPath?: string; error?: string }>> {
-  const { readFile, writeFile } = await import('fs/promises')
-  const results: Array<{ taskId: string; success: boolean; outputPath?: string; error?: string }> = []
+  tasks: BatchParamsEnhanced[],
+  report: (taskId: string, progress: number, status: 'processing' | 'completed' | 'failed' | 'cancelled', extra?: { outputPath?: string; error?: string }) => void,
+  options: BatchProcessOptions = {}
+): Promise<BatchOneResult[]> {
+  resetBatchCancel()
+  const concurrency = Math.max(1, Math.min(4, options.concurrency ?? 2))
+  const isCancelled = () => batchCancelled || (options.isCancelled?.() ?? false)
+  const results: BatchOneResult[] = []
+  let nextIndex = 0
 
-  for (const task of tasks) {
-    try {
-      report(task.taskId, 0, 'processing')
+  /** 从共享队列取下一个未处理任务；已取消则返回 cancelled 占位 */
+  const takeNext = (): BatchParamsEnhanced | null => {
+    if (nextIndex >= tasks.length) return null
+    const task = tasks[nextIndex++]
+    if (isCancelled()) {
+      report(task.taskId, 0, 'cancelled')
+      results.push({ taskId: task.taskId, success: false, error: '已取消' })
+      return null
+    }
+    return task
+  }
 
-      const buffer = await readFile(task.pdfPath)
-      const pdfDoc = await loadPdfDocument(buffer)
-      // 每个 pdfDoc 独立缓存，同一印章多页复用同一 PDFImage【BUG-09】
-      const ctx: PdfWorkContext = { pdfDoc, imageCache: new Map() }
-      const pages = pdfDoc.getPages()
-
-      await applyStamps(ctx, pages, task.stamps)
-      await applyCrossPageStampsCached(ctx, pages, task.crossPageStamps || [])
-
-      const pdfBytes = await pdfDoc.save()
-      await writeFile(task.outputPath, pdfBytes)
-
-      results.push({ taskId: task.taskId, success: true, outputPath: task.outputPath })
-      report(task.taskId, 100, 'completed', { outputPath: task.outputPath })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '未知错误'
-      results.push({ taskId: task.taskId, success: false, error: message })
-      report(task.taskId, 0, 'failed', { error: message })
+  /** 单个 worker：循环取任务直到队列空 */
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const task = takeNext()
+      if (!task) {
+        // 队列空 或 已取消：若取消，把剩余任务全部标记 cancelled
+        if (isCancelled()) {
+          while (nextIndex < tasks.length) {
+            const rest = tasks[nextIndex++]
+            report(rest.taskId, 0, 'cancelled')
+            results.push({ taskId: rest.taskId, success: false, error: '已取消' })
+          }
+        }
+        return
+      }
+      const result = await runOneBatchTask(task, report)
+      results.push(result)
     }
   }
 
+  // 启动 min(concurrency, tasks.length) 个 worker 并行消费队列
+  const workerCount = Math.min(concurrency, tasks.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  // 并发完成顺序不定，按原任务顺序重排，保证 CSV 报告与界面列表一致
+  const order = new Map(tasks.map((t, i) => [t.taskId, i]))
+  results.sort((a, b) => (order.get(a.taskId) ?? 0) - (order.get(b.taskId) ?? 0))
   return results
 }

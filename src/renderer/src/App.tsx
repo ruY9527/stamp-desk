@@ -4,6 +4,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
+import { FileText } from 'lucide-react'
 import { useStampStore } from './stores/useStampStore'
 import { Toolbar } from './components/Toolbar'
 import { PdfPreview } from './components/PdfPreview'
@@ -11,6 +12,9 @@ import { StampPanel } from './components/StampPanel'
 import { BatchPanel } from './components/BatchPanel'
 import { ToastContainer } from './components/Toast'
 import { ConfirmDialogContainer } from './components/ConfirmDialog'
+import { PropertyBar } from './components/PropertyBar'
+import { PageThumbnails } from './components/PageThumbnails'
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
 
 /**
  * 应用主组件
@@ -22,6 +26,9 @@ export default function App() {
   // BUG-05：用 ref 区分「初始化尚未加载」与「用户确实删空了印章库」
   const stampsLoadedRef = useRef(false)
   const [isDragging, setIsDragging] = useState(false)
+
+  // 【FEAT-04】全局快捷键（撤销/重做/复制粘贴/删除/方向键微调）
+  useKeyboardShortcuts()
 
   // 初始化时加载模板列表和印章库
   useEffect(() => {
@@ -90,7 +97,7 @@ export default function App() {
 
   return (
     <div
-      className="h-screen flex flex-col bg-gray-50 relative"
+      className="h-screen flex flex-col bg-gray-50 dark:bg-background relative"
       onDrop={handleDrop}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -100,13 +107,27 @@ export default function App() {
 
       {/* 主内容区域 */}
       <div className="flex-1 flex overflow-hidden">
-        {/* 左侧: PDF预览区 */}
+        {/* 左侧: PDF预览区（【FEAT-11】含缩略图侧栏） */}
         <div className="flex-1 flex flex-col min-w-0">
-          {pdfFile ? <PdfPreview /> : <EmptyState onOpen={openPdfFile} />}
+          {pdfFile ? (
+            <>
+              {/* 【FEAT-02/04】选中印章时的属性栏（mm 尺寸/透明度/旋转/复制多页） */}
+              <PropertyBar />
+              <div className="flex-1 flex overflow-hidden min-h-0">
+                {/* 【FEAT-11】缩略图侧栏 + 主预览 */}
+                <PageThumbnails />
+                <div className="flex-1 min-w-0 flex flex-col">
+                  <PdfPreview />
+                </div>
+              </div>
+            </>
+          ) : (
+            <EmptyState onOpen={openPdfFile} />
+          )}
         </div>
 
         {/* 右侧: 印章面板 */}
-        <div className="w-80 border-l border-gray-200 bg-white flex flex-col">
+        <div className="w-80 border-l border-gray-200 dark:border-border bg-white dark:bg-card flex flex-col">
           <StampPanel />
         </div>
       </div>
@@ -117,7 +138,7 @@ export default function App() {
       {/* BUG-12：拖拽高亮遮罩，覆盖整个窗口提示可替换 PDF */}
       {isDragging && (
         <div className="absolute inset-0 z-50 pointer-events-none flex items-center justify-center bg-blue-500/10 border-4 border-dashed border-blue-500">
-          <div className="bg-white/90 px-6 py-3 rounded-xl text-blue-600 font-semibold shadow-lg">
+          <div className="bg-white/90 dark:bg-card/90 px-6 py-3 rounded-xl text-blue-600 font-semibold shadow-lg">
             松开以打开 / 替换 PDF
           </div>
         </div>
@@ -147,7 +168,7 @@ function EmptyState({ onOpen }: { onOpen: (filePath: string, fileName?: string) 
         className="text-center p-12 border-2 border-dashed border-gray-300 rounded-2xl cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 transition-all max-w-md"
         onClick={handleClick}
       >
-        <div className="text-6xl mb-4">📄</div>
+        <div className="mb-4 flex justify-center"><FileText size={72} strokeWidth={1.2} className="text-blue-400" /></div>
         <h2 className="text-xl font-semibold text-gray-700 mb-2">
           拖拽PDF文件到此处
         </h2>

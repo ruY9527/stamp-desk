@@ -1,6 +1,12 @@
 /**
  * Zustand 全局状态管理
- * 管理PDF文件、印章、页面状态等所有应用状态
+ * 管理 PDF 文件、印章、页面状态等所有应用状态
+ *
+ * 【FEAT-02/03/04】新增：
+ * - currentPageSizePt：当前页原始点数尺寸（mm 换算来源）
+ * - selectedPlacedStampId：画布上选中的印章（区别于印章库选中 selectedStampId）
+ * - past/future：Undo/Redo 历史栈（上限 50 步，仅快照 pageStamps + crossPageStamps）
+ * - 键盘微调、复制粘贴、居中、复制到所有页、透明度/旋转设置等操作
  */
 
 import { create } from 'zustand'
@@ -9,74 +15,111 @@ import type {
   StampConfig,
   PageStamp,
   StampTemplate,
-  BatchTask,
   CrossPageStampConfig,
+  BatchTask,
+  WatermarkConfig,
 } from '@shared/index'
 import { generateId } from '../utils/file'
+
+/** 历史栈上限（FEAT-04） */
+const HISTORY_LIMIT = 50
+
+/** 历史快照：仅保存盖章布局，不含印章库与模板 */
+interface HistorySnapshot {
+  pageStamps: Record<number, PageStamp[]>
+  crossPageStamps: CrossPageStampConfig[]
+}
+
+/** 当前页原始点数尺寸（FEAT-02） */
+export interface PageSizePt {
+  widthPt: number
+  heightPt: number
+}
 
 /** 应用状态接口 */
 interface StampState {
   // === PDF 相关 ===
-  /** 当前PDF文件信息 */
   pdfFile: PdfFileInfo | null
-  /** PDF文件的ArrayBuffer */
   pdfBuffer: ArrayBuffer | null
-  /** 当前页码 (从0开始) */
   currentPage: number
-  /** 缩放比例 */
   zoom: number
+  /** 【FEAT-02】当前页原始物理尺寸（pt），用于 mm ↔ 归一化换算 */
+  currentPageSizePt: PageSizePt
+  /** 【FEAT-11】预览容器可见尺寸（CSS px），供适应宽/高缩放计算 */
+  previewViewport: { width: number; height: number }
+  /** 【FEAT-13】平铺文字水印配置 */
+  watermark: WatermarkConfig
 
   // === 印章相关 ===
-  /** 已加载的印章配置列表 */
   stampConfigs: StampConfig[]
-  /** 当前选中的印章ID */
+  /** 印章库列表选中 ID（非画布选中） */
   selectedStampId: string | null
-  /** 各页面上的印章记录 */
+  /** 【FEAT-04】画布上选中印章的唯一 ID */
+  selectedPlacedStampId: string | null
   pageStamps: Record<number, PageStamp[]>
-  /** 骑缝章配置 */
   crossPageStamps: CrossPageStampConfig[]
+  /** 【FEAT-04】复制粘贴剪贴板 */
+  clipboard: PageStamp | null
 
   // === 批量处理 ===
-  /** 批量处理任务列表 */
   batchTasks: BatchTask[]
 
   // === 模板 ===
-  /** 已保存的模板列表 */
   templates: StampTemplate[]
-  /** 默认模板ID */
   defaultTemplateId: string | null
+
+  // === Undo/Redo（FEAT-04）===
+  past: HistorySnapshot[]
+  future: HistorySnapshot[]
 
   // === 操作 ===
   setPdfFile: (file: PdfFileInfo | null) => void
   setPdfBuffer: (buffer: ArrayBuffer | null) => void
   setCurrentPage: (page: number) => void
   setZoom: (zoom: number) => void
+  setCurrentPageSizePt: (size: PageSizePt) => void
+  /** 【FEAT-11】更新预览容器尺寸 */
+  setPreviewViewport: (size: { width: number; height: number }) => void
+  /** 【FEAT-13】更新水印配置 */
+  setWatermark: (config: WatermarkConfig) => void
   addStampConfig: (config: StampConfig) => void
   setStampConfigs: (configs: StampConfig[]) => void
+  /** 【FEAT-07】修改印章元数据（重命名/分类/抠图覆盖） */
+  updateStampConfig: (id: string, patch: Partial<StampConfig>) => void
   removeStampConfig: (id: string) => void
   selectStamp: (id: string | null) => void
-  /** 放置印章：内部保证生成唯一 id（BUG-11 数组下标作 key 会串位） */
+  selectPlacedStamp: (id: string | null) => void
   placeStamp: (pageIndex: number, stamp: Omit<PageStamp, 'id'> & { id?: string }) => void
-  /** 按印章唯一 id 移除（BUG-11） */
   removePageStamp: (pageIndex: number, stampId: string) => void
-  /** 按印章唯一 id 更新位置（BUG-11） */
   updateStampPosition: (pageIndex: number, stampId: string, position: PageStamp['position']) => void
   addCrossPageStamp: (config: CrossPageStampConfig) => void
-  /** 按骑缝章唯一 id 移除（BUG-01） */
   removeCrossPageStamp: (id: string) => void
-  /** 按骑缝章唯一 id 更新参数（BUG-01 参数编辑闭环） */
   updateCrossPageStamp: (id: string, updates: Partial<CrossPageStampConfig>) => void
+  /** 【FEAT-04】修改选中印章属性（透明度/旋转/位置补丁） */
+  updateSelectedStamp: (patch: Partial<PageStamp['position']>) => void
+  /** 【FEAT-04】方向键微调（传入归一化 delta） */
+  nudgeSelectedStamp: (dxNorm: number, dyNorm: number) => void
+  /** 【FEAT-04】复制 / 粘贴选中印章 */
+  copySelectedStamp: () => void
+  pasteStamp: () => void
+  /** 【FEAT-04】水平/垂直居中 */
+  centerSelectedStamp: (axis: 'h' | 'v') => void
+  /** 【FEAT-04】复制到所有页 / 奇数页 / 偶数页 */
+  duplicateSelectedToPages: (mode: 'all' | 'odd' | 'even') => void
+  /** 【FEAT-04】撤销 / 重做 */
+  undo: () => void
+  redo: () => void
   addBatchTask: (task: BatchTask) => void
   updateBatchTask: (id: string, updates: Partial<BatchTask>) => void
+  /** 【FEAT-09】删除单条任务（处理中不可删由组件层约束） */
+  removeBatchTask: (id: string) => void
   clearBatchTasks: () => void
   setTemplates: (templates: StampTemplate[]) => void
   setDefaultTemplateId: (id: string | null) => void
   deleteTemplate: (templateId: string) => void
   loadFromTemplate: (template: StampTemplate) => void
   saveAsTemplate: (name: string) => StampTemplate
-  /** 重置工作区：仅清空 PDF 与盖章布局，保留印章库与模板（BUG-04） */
   resetWorkspace: () => void
-  /** 完全重置（语义化保留，实际 UI 不再直接调用） */
   reset: () => void
 }
 
@@ -88,28 +131,63 @@ const workspaceState = {
   pageStamps: {} as Record<number, PageStamp[]>,
   crossPageStamps: [] as CrossPageStampConfig[],
   batchTasks: [] as BatchTask[],
+  selectedPlacedStampId: null,
+}
+
+/** 深拷贝快照（印章布局结构简单，JSON 拷贝足够且零依赖） */
+function makeSnapshot(state: StampState): HistorySnapshot {
+  return {
+    pageStamps: JSON.parse(JSON.stringify(state.pageStamps)),
+    crossPageStamps: JSON.parse(JSON.stringify(state.crossPageStamps)),
+  }
+}
+
+/** 生成"记录历史"的补丁：把当前布局压入 past 并清空 future */
+function withHistory(state: StampState): Pick<StampState, 'past' | 'future'> {
+  return {
+    past: [...state.past, makeSnapshot(state)].slice(-HISTORY_LIMIT),
+    future: [],
+  }
 }
 
 /** 初始状态 */
 const initialState = {
   ...workspaceState,
   zoom: 1,
+  currentPageSizePt: { widthPt: 595.28, heightPt: 841.89 } as PageSizePt,
+  previewViewport: { width: 800, height: 600 },
+  watermark: {
+    enabled: false,
+    text: '',
+    fontSize: 48,
+    color: '#999999',
+    opacity: 0.15,
+    angle: -30,
+    gapX: 200,
+    gapY: 160,
+  } as WatermarkConfig,
   stampConfigs: [] as StampConfig[],
   selectedStampId: null,
+  clipboard: null as PageStamp | null,
   templates: [] as StampTemplate[],
   defaultTemplateId: null,
+  past: [] as HistorySnapshot[],
+  future: [] as HistorySnapshot[],
 }
 
 export const useStampStore = create<StampState>((set, get) => ({
   ...initialState,
 
-  // BUG-11：切换 PDF 时清空旧文档的印章布局，避免残留在同一坐标
+  // BUG-11：切换 PDF 时清空旧文档的印章布局，避免残留在同一坐标；历史一并清空
   setPdfFile: (file) =>
     set({
       pdfFile: file,
       currentPage: 0,
       pageStamps: {},
       crossPageStamps: [],
+      selectedPlacedStampId: null,
+      past: [],
+      future: [],
     }),
 
   setPdfBuffer: (buffer) => set({ pdfBuffer: buffer }),
@@ -123,10 +201,21 @@ export const useStampStore = create<StampState>((set, get) => ({
 
   setZoom: (zoom) => set({ zoom: Math.max(0.25, Math.min(3, zoom)) }),
 
+  setCurrentPageSizePt: (size) => set({ currentPageSizePt: size }),
+
+  setPreviewViewport: (size) => set({ previewViewport: size }),
+
+  setWatermark: (config) => set({ watermark: config }),
+
   addStampConfig: (config) =>
     set((state) => ({ stampConfigs: [...state.stampConfigs, config] })),
 
   setStampConfigs: (configs) => set({ stampConfigs: configs }),
+
+  updateStampConfig: (id, patch) =>
+    set((state) => ({
+      stampConfigs: state.stampConfigs.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+    })),
 
   removeStampConfig: (id) =>
     set((state) => ({
@@ -136,8 +225,11 @@ export const useStampStore = create<StampState>((set, get) => ({
 
   selectStamp: (id) => set({ selectedStampId: id }),
 
+  selectPlacedStamp: (id) => set({ selectedPlacedStampId: id }),
+
   placeStamp: (pageIndex, stamp) =>
     set((state) => ({
+      ...withHistory(state),
       pageStamps: {
         ...state.pageStamps,
         // BUG-11：每个印章分配稳定唯一 id，供 React key 与后续拖动定位使用
@@ -147,14 +239,18 @@ export const useStampStore = create<StampState>((set, get) => ({
 
   removePageStamp: (pageIndex, stampId) =>
     set((state) => ({
+      ...withHistory(state),
       pageStamps: {
         ...state.pageStamps,
         [pageIndex]: (state.pageStamps[pageIndex] || []).filter((s) => s.id !== stampId),
       },
+      selectedPlacedStampId:
+        state.selectedPlacedStampId === stampId ? null : state.selectedPlacedStampId,
     })),
 
   updateStampPosition: (pageIndex, stampId, position) =>
     set((state) => ({
+      ...withHistory(state),
       pageStamps: {
         ...state.pageStamps,
         [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) =>
@@ -165,18 +261,184 @@ export const useStampStore = create<StampState>((set, get) => ({
 
   addCrossPageStamp: (config) =>
     set((state) => ({
+      ...withHistory(state),
       crossPageStamps: [...state.crossPageStamps, { ...config, id: config.id || generateId() }],
     })),
 
   removeCrossPageStamp: (id) =>
     set((state) => ({
+      ...withHistory(state),
       crossPageStamps: state.crossPageStamps.filter((c) => c.id !== id),
     })),
 
   updateCrossPageStamp: (id, updates) =>
     set((state) => ({
+      ...withHistory(state),
       crossPageStamps: state.crossPageStamps.map((c) => (c.id === id ? { ...c, ...updates } : c)),
     })),
+
+  /** 修改选中印章属性：先定位其所在页，再更新 */
+  updateSelectedStamp: (patch) => {
+    const { selectedPlacedStampId, pageStamps } = get()
+    if (!selectedPlacedStampId) return
+    for (const [pageKey, list] of Object.entries(pageStamps)) {
+      const hit = list.find((s) => s.id === selectedPlacedStampId)
+      if (!hit) continue
+      const pageIndex = Number(pageKey)
+      set((state) => ({
+        ...withHistory(state),
+        pageStamps: {
+          ...state.pageStamps,
+          [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) =>
+            s.id === selectedPlacedStampId
+              ? {
+                  ...s,
+                  position: {
+                    ...s.position,
+                    ...patch,
+                    x: patch.x != null ? Math.max(0, Math.min(1, patch.x)) : s.position.x,
+                    y: patch.y != null ? Math.max(0, Math.min(1, patch.y)) : s.position.y,
+                    opacity:
+                      patch.opacity != null
+                        ? Math.max(0.1, Math.min(1, patch.opacity))
+                        : s.position.opacity,
+                  },
+                }
+              : s
+          ),
+        },
+      }))
+      return
+    }
+  },
+
+  /** 方向键微调：传归一化 delta（组件按 1px/10px 换算后传入） */
+  nudgeSelectedStamp: (dxNorm, dyNorm) => {
+    const { selectedPlacedStampId, pageStamps } = get()
+    if (!selectedPlacedStampId) return
+    for (const [pageKey, list] of Object.entries(pageStamps)) {
+      const hit = list.find((s) => s.id === selectedPlacedStampId)
+      if (!hit) continue
+      const pageIndex = Number(pageKey)
+      set((state) => ({
+        ...withHistory(state),
+        pageStamps: {
+          ...state.pageStamps,
+          [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) =>
+            s.id === selectedPlacedStampId
+              ? {
+                  ...s,
+                  position: {
+                    ...s.position,
+                    x: Math.max(0, Math.min(1, s.position.x + dxNorm)),
+                    y: Math.max(0, Math.min(1, s.position.y + dyNorm)),
+                  },
+                }
+              : s
+          ),
+        },
+      }))
+      return
+    }
+  },
+
+  copySelectedStamp: () => {
+    const { selectedPlacedStampId, pageStamps } = get()
+    if (!selectedPlacedStampId) return
+    for (const list of Object.values(pageStamps)) {
+      const hit = list.find((s) => s.id === selectedPlacedStampId)
+      if (hit) {
+        set({ clipboard: JSON.parse(JSON.stringify(hit)) })
+        return
+      }
+    }
+  },
+
+  pasteStamp: () => {
+    const { clipboard, currentPage } = get()
+    if (!clipboard) return
+    set((state) => ({
+      ...withHistory(state),
+      pageStamps: {
+        ...state.pageStamps,
+        [currentPage]: [
+          ...(state.pageStamps[currentPage] || []),
+          {
+            ...JSON.parse(JSON.stringify(clipboard)),
+            id: generateId(),
+            position: {
+              ...clipboard.position,
+              x: Math.min(1, clipboard.position.x + 0.02),
+              y: Math.min(1, clipboard.position.y + 0.02),
+              pageIndex: currentPage,
+            },
+          },
+        ],
+      },
+    }))
+  },
+
+  centerSelectedStamp: (axis) => {
+    const { selectedPlacedStampId } = get()
+    const patch =
+      axis === 'h'
+        ? { x: (1 - (get().pageStamps[get().currentPage]?.find((s) => s.id === selectedPlacedStampId)?.position.width ?? 0.1)) / 2 }
+        : { y: (1 - (get().pageStamps[get().currentPage]?.find((s) => s.id === selectedPlacedStampId)?.position.height ?? 0.1)) / 2 }
+    get().updateSelectedStamp(patch)
+  },
+
+  duplicateSelectedToPages: (mode) => {
+    const { selectedPlacedStampId, pageStamps, pdfFile } = get()
+    if (!selectedPlacedStampId || !pdfFile) return
+    let source: PageStamp | undefined
+    for (const list of Object.values(pageStamps)) {
+      source = list.find((s) => s.id === selectedPlacedStampId)
+      if (source) break
+    }
+    if (!source) return
+    set((state) => {
+      const next = { ...state.pageStamps }
+      for (let i = 0; i < pdfFile.pageCount; i++) {
+        // 0 基索引：奇数页(第1,3,5页) => i 偶数；偶数页 => i 奇数
+        if (mode === 'odd' && i % 2 !== 0) continue
+        if (mode === 'even' && i % 2 === 0) continue
+        const list = [...(next[i] || [])]
+        list.push({
+          ...JSON.parse(JSON.stringify(source)),
+          id: generateId(),
+          position: { ...source!.position, pageIndex: i },
+        })
+        next[i] = list
+      }
+      return { ...withHistory(state), pageStamps: next }
+    })
+  },
+
+  undo: () =>
+    set((state) => {
+      if (state.past.length === 0) return state
+      const previous = state.past[state.past.length - 1]
+      return {
+        pageStamps: previous.pageStamps,
+        crossPageStamps: previous.crossPageStamps,
+        past: state.past.slice(0, -1),
+        future: [makeSnapshot(state), ...state.future].slice(0, HISTORY_LIMIT),
+        selectedPlacedStampId: null,
+      }
+    }),
+
+  redo: () =>
+    set((state) => {
+      if (state.future.length === 0) return state
+      const next = state.future[0]
+      return {
+        pageStamps: next.pageStamps,
+        crossPageStamps: next.crossPageStamps,
+        past: [...state.past, makeSnapshot(state)].slice(-HISTORY_LIMIT),
+        future: state.future.slice(1),
+        selectedPlacedStampId: null,
+      }
+    }),
 
   addBatchTask: (task) =>
     set((state) => ({ batchTasks: [...state.batchTasks, task] })),
@@ -185,6 +447,9 @@ export const useStampStore = create<StampState>((set, get) => ({
     set((state) => ({
       batchTasks: state.batchTasks.map((t) => (t.id === id ? { ...t, ...updates } : t)),
     })),
+
+  removeBatchTask: (id) =>
+    set((state) => ({ batchTasks: state.batchTasks.filter((t) => t.id !== id) })),
 
   clearBatchTasks: () => set({ batchTasks: [] }),
 
@@ -207,31 +472,38 @@ export const useStampStore = create<StampState>((set, get) => ({
       if (!stampsByPage[page]) stampsByPage[page] = []
       stampsByPage[page].push(stamp)
     }
-    set({
+    set((state) => ({
+      ...withHistory(state),
       pageStamps: stampsByPage,
       crossPageStamps: (template.crossPageStamps || []).map((c) => ({
         ...c,
         id: c.id || generateId(),
       })),
-    })
+      // 【FEAT-13】恢复模板水印；旧模板无此字段时保留配置但关闭（向后兼容）
+      watermark: template.watermark
+        ? { ...template.watermark, tileImageBase64: template.watermark.tileImageBase64 }
+        : { ...state.watermark, enabled: false },
+    }))
   },
 
   // BUG-01：保存模板时把骑缝章配置一并持久化
   saveAsTemplate: (name) => {
-    const { pageStamps, crossPageStamps } = get()
+    const { pageStamps, crossPageStamps, watermark } = get()
     const allStamps: PageStamp[] = Object.values(pageStamps).flat()
     const template: StampTemplate = {
       id: `tpl_${generateId()}`,
       name,
       stamps: allStamps,
       crossPageStamps,
+      // 【FEAT-13】水印配置随模板持久化
+      watermark,
       createdAt: Date.now(),
     }
     return template
   },
 
   // BUG-04：只重置工作区，印章库 stampConfigs 与 templates 保持不动
-  resetWorkspace: () => set(workspaceState),
+  resetWorkspace: () => set({ ...workspaceState, past: [], future: [] }),
 
   reset: () => set(initialState),
 }))

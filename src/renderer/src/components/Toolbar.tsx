@@ -3,10 +3,32 @@
  * 提供PDF选择、缩放、页面导航、模板管理等功能
  */
 
+import { useEffect, useState } from 'react'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Minus,
+  Plus,
+  FilePlus2,
+  FileDown,
+  Save,
+  RotateCcw,
+  Maximize2,
+  Rows3,
+  Sun,
+  Moon,
+  Monitor,
+  Keyboard,
+  FolderOpen,
+} from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { buildStampedFilePath } from '../utils/file'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
+import { ExportOptionsModal } from './ExportOptionsModal'
+import { ShortcutsModal } from './ShortcutsModal'
+import { useTheme } from '../hooks/useTheme'
+import type { ThemeMode } from '../hooks/useTheme'
 import type {
   StampPosition,
   CrossPageStampConfig,
@@ -42,6 +64,11 @@ export function resolveStampsForExport(): {
         side: cps.side,
         heightPercent: cps.heightPercent,
         topPercent: cps.topPercent,
+        // 【FEAT-01】页码范围与透明度一并导出
+        opacity: cps.opacity,
+        pageRangeMode: cps.pageRangeMode,
+        startPage: cps.startPage,
+        endPage: cps.endPage,
       })
     }
   }
@@ -69,6 +96,11 @@ export function resolveTemplateForExport(template: {
         side: cps.side,
         heightPercent: cps.heightPercent,
         topPercent: cps.topPercent,
+        // 【FEAT-01】页码范围与透明度一并导出
+        opacity: cps.opacity,
+        pageRangeMode: cps.pageRangeMode,
+        startPage: cps.startPage,
+        endPage: cps.endPage,
       })
     }
   }
@@ -84,6 +116,53 @@ export function Toolbar() {
   const setPdfFile = useStampStore((s) => s.setPdfFile)
   const setPdfBuffer = useStampStore((s) => s.setPdfBuffer)
   const resetWorkspace = useStampStore((s) => s.resetWorkspace)
+  const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
+  const previewViewport = useStampStore((s) => s.previewViewport)
+
+  // 【FEAT-11】页码输入框临时值（回车跳转到指定页）
+  const [pageInput, setPageInput] = useState('')
+  // 【FEAT-12/13/14】导出选项弹窗（扁平化/水印/签名）
+  const [showExportOptions, setShowExportOptions] = useState(false)
+  // 【FEAT-15】暗黑模式 + 快捷键速查
+  const { mode: themeMode, setMode: setThemeMode } = useTheme()
+  const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showThemeMenu, setShowThemeMenu] = useState(false)
+
+  // 【FEAT-15】按 ? 键（Shift+/）打开快捷键速查；输入态不拦截
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '?') return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      e.preventDefault()
+      setShowShortcuts(true)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  /** 【FEAT-11】适应宽度：按容器宽度 / 页面原始宽度计算 zoom（留 32px 内边距） */
+  const handleFitWidth = () => {
+    if (currentPageSizePt.widthPt <= 0) return
+    setZoom((previewViewport.width - 32) / currentPageSizePt.widthPt)
+  }
+
+  /** 【FEAT-11】适应页面：取宽高两方向较小 zoom，保证整页可见 */
+  const handleFitPage = () => {
+    if (currentPageSizePt.widthPt <= 0 || currentPageSizePt.heightPt <= 0) return
+    const zw = (previewViewport.width - 32) / currentPageSizePt.widthPt
+    const zh = (previewViewport.height - 32) / currentPageSizePt.heightPt
+    setZoom(Math.min(zw, zh))
+  }
+
+  /** 【FEAT-11】页码回车跳转（输入 1-based，转 0-based） */
+  const commitPageJump = () => {
+    const n = Number(pageInput)
+    if (!pdfFile || !Number.isFinite(n)) return
+    const target = Math.max(1, Math.min(pdfFile.pageCount, Math.round(n))) - 1
+    setCurrentPage(target)
+    setPageInput('')
+  }
 
   /** 选择PDF文件：使用主进程返回的真实 fileSize（BUG-12） */
   const handleSelectPdf = async () => {
@@ -105,35 +184,27 @@ export function Toolbar() {
     }
   }
 
-  /** 导出盖章后的PDF（BUG-01 骑缝章 / BUG-06 安全文件名 / BUG-14 Toast） */
-  const handleExport = async () => {
+  /**
+   * 打开导出选项弹窗（FEAT-12/13/14）
+   * 完整的盖章→水印→扁平化→签名→保存流水线在 ExportOptionsModal 中执行。
+   */
+  const handleExport = () => {
     if (!pdfFile) return
-
     const { stamps, crossPageStamps } = resolveStampsForExport()
-
-    if (stamps.length === 0 && crossPageStamps.length === 0) {
-      toast.warning('请先放置印章或添加骑缝章')
+    const watermark = useStampStore.getState().watermark
+    if (stamps.length === 0 && crossPageStamps.length === 0 && !(watermark.enabled && watermark.text.trim())) {
+      toast.warning('请先放置印章、添加骑缝章或配置水印')
       return
     }
+    setShowExportOptions(true)
+  }
 
+  /** 【FEAT-16】打开应用日志目录 */
+  const handleOpenLogs = async () => {
     try {
-      // 传文件路径给主进程，避免 ArrayBuffer 跨 IPC 传输 detach
-      const result = await window.electronAPI.stampPdf({
-        filePath: pdfFile.filePath,
-        stamps,
-        crossPageStamps,
-      })
-
-      // BUG-06：用 buildStampedFilePath 正确处理大写 .PDF 与路径含 .pdf 的情况
-      const stampedPath = buildStampedFilePath(pdfFile.filePath)
-      const defaultName = stampedPath.split(/[/\\]/).pop() || 'output.pdf'
-      const saved = await window.electronAPI.saveFile(result, defaultName)
-      if (saved) {
-        toast.success('导出成功：' + saved.split(/[/\\]/).pop())
-      }
-    } catch (err) {
-      console.error('导出失败:', err)
-      toast.error('导出失败：' + (err instanceof Error ? err.message : '未知错误'))
+      await window.electronAPI.openLogs()
+    } catch {
+      toast.error('打开日志目录失败')
     }
   }
 
@@ -170,45 +241,55 @@ export function Toolbar() {
       <div className="flex items-center gap-2">
         <button
           onClick={handleSelectPdf}
-          className="px-3 py-1.5 bg-blue-500 text-white text-sm rounded-md hover:bg-blue-600 transition-colors"
+          className="px-3 py-1.5 bg-blue-500 text-white text-sm rounded-md hover:bg-blue-600 transition-colors flex items-center gap-1"
         >
-          打开PDF
+          <FilePlus2 size={15} /> 打开PDF
         </button>
         {pdfFile && (
           <button
             onClick={handleExport}
-            className="px-3 py-1.5 bg-green-500 text-white text-sm rounded-md hover:bg-green-600 transition-colors"
+            className="px-3 py-1.5 bg-green-500 text-white text-sm rounded-md hover:bg-green-600 transition-colors flex items-center gap-1"
           >
-            导出PDF
+            <FileDown size={15} /> 导出PDF
           </button>
         )}
       </div>
 
       {/* 中间: 文件信息 */}
       {pdfFile && (
-        <div className="flex items-center gap-4 flex-1 justify-center">
-          <span className="text-sm text-gray-600 truncate max-w-48" title={pdfFile.fileName}>
+        <div className="flex items-center gap-3 flex-1 justify-center">
+          <span className="text-sm text-gray-600 truncate max-w-40" title={pdfFile.fileName}>
             {pdfFile.fileName}
           </span>
 
-          {/* 页面导航 */}
+          {/* 【FEAT-11】页面导航：翻页按钮 + 可输入页码回车跳转 */}
           <div className="flex items-center gap-1">
             <button
               onClick={() => setCurrentPage(currentPage - 1)}
               disabled={currentPage <= 0}
-              className="px-2 py-1 text-sm border rounded disabled:opacity-50 hover:bg-gray-50"
+              className="p-1 border rounded disabled:opacity-50 hover:bg-gray-50"
+              title="上一页"
             >
-              ‹
+              <ChevronLeft size={14} />
             </button>
-            <span className="text-sm min-w-16 text-center">
-              {currentPage + 1} / {pdfFile.pageCount}
-            </span>
+            <input
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              onBlur={commitPageJump}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitPageJump()
+              }}
+              placeholder={`${currentPage + 1}/${pdfFile.pageCount}`}
+              className="w-16 text-sm text-center border rounded py-0.5"
+              title="输入页码后回车跳转"
+            />
             <button
               onClick={() => setCurrentPage(currentPage + 1)}
               disabled={currentPage >= pdfFile.pageCount - 1}
-              className="px-2 py-1 text-sm border rounded disabled:opacity-50 hover:bg-gray-50"
+              className="p-1 border rounded disabled:opacity-50 hover:bg-gray-50"
+              title="下一页"
             >
-              ›
+              <ChevronRight size={14} />
             </button>
           </div>
 
@@ -216,42 +297,115 @@ export function Toolbar() {
           <div className="flex items-center gap-1">
             <button
               onClick={() => setZoom(zoom - 0.1)}
-              className="px-2 py-1 text-sm border rounded hover:bg-gray-50"
+              className="p-1 border rounded hover:bg-gray-50"
+              title="缩小"
             >
-              −
+              <Minus size={14} />
             </button>
             <span className="text-sm min-w-12 text-center">
               {Math.round(zoom * 100)}%
             </span>
             <button
               onClick={() => setZoom(zoom + 0.1)}
-              className="px-2 py-1 text-sm border rounded hover:bg-gray-50"
+              className="p-1 border rounded hover:bg-gray-50"
+              title="放大"
             >
-              +
+              <Plus size={14} />
+            </button>
+          </div>
+
+          {/* 【FEAT-11】适应宽度 / 适应页面快捷缩放 */}
+          <div className="flex items-center gap-1">
+            <button
+              onClick={handleFitWidth}
+              className="p-1 border rounded hover:bg-gray-50"
+              title="适应宽度"
+            >
+              <Rows3 size={14} />
+            </button>
+            <button
+              onClick={handleFitPage}
+              className="p-1 border rounded hover:bg-gray-50"
+              title="适应页面"
+            >
+              <Maximize2 size={14} />
             </button>
           </div>
         </div>
       )}
 
-      {/* 右侧: 模板和重置 */}
+      {/* 右侧: 主题 / 快捷键 / 模板 / 重置 */}
       <div className="flex items-center gap-2 ml-auto">
+        {/* 【FEAT-15】主题三态切换 */}
+        <div className="relative">
+          <button
+            onClick={() => setShowThemeMenu((v) => !v)}
+            className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
+            title="切换主题"
+          >
+            {themeMode === 'dark' ? <Moon size={15} /> : themeMode === 'light' ? <Sun size={15} /> : <Monitor size={15} />}
+          </button>
+          {showThemeMenu && (
+            <div className="absolute right-0 top-9 z-40 w-32 bg-white dark:bg-card border border-gray-200 dark:border-border rounded-lg shadow-lg py-1">
+              {([
+                { key: 'light', label: '亮色', icon: Sun },
+                { key: 'dark', label: '暗色', icon: Moon },
+                { key: 'system', label: '跟随系统', icon: Monitor },
+              ] as { key: ThemeMode; label: string; icon: typeof Sun }[]).map((item) => (
+                <button
+                  key={item.key}
+                  onClick={() => {
+                    setThemeMode(item.key)
+                    setShowThemeMenu(false)
+                  }}
+                  className={`w-full px-3 py-1.5 text-sm flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-secondary ${
+                    themeMode === item.key ? 'text-blue-600 dark:text-blue-400' : 'text-gray-700 dark:text-foreground'
+                  }`}
+                >
+                  <item.icon size={14} /> {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {/* 【FEAT-15】快捷键速查（? 键也可触发） */}
+        <button
+          onClick={() => setShowShortcuts(true)}
+          className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
+          title="快捷键速查 (?)"
+        >
+          <Keyboard size={15} />
+        </button>
+        {/* 【FEAT-16】打开日志目录 */}
+        <button
+          onClick={handleOpenLogs}
+          className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
+          title="打开日志目录"
+        >
+          <FolderOpen size={15} />
+        </button>
         {pdfFile && (
           <>
             <button
               onClick={handleSaveTemplate}
-              className="px-3 py-1.5 text-sm border rounded-md hover:bg-gray-50 transition-colors"
+              className="px-3 py-1.5 text-sm border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
             >
-              保存模板
+              <Save size={14} /> 保存模板
             </button>
             <button
               onClick={handleReset}
-              className="px-3 py-1.5 text-sm border border-red-300 text-red-600 rounded-md hover:bg-red-50 transition-colors"
+              className="px-3 py-1.5 text-sm border border-red-300 text-red-600 rounded-md hover:bg-red-50 transition-colors flex items-center gap-1"
             >
-              重置
+              <RotateCcw size={14} /> 重置
             </button>
           </>
         )}
       </div>
+
+      {/* 【FEAT-12/13/14】导出选项弹窗 */}
+      {showExportOptions && <ExportOptionsModal onClose={() => setShowExportOptions(false)} />}
+      {/* 【FEAT-15】快捷键速查弹窗 */}
+      <ShortcutsModal open={showShortcuts} onOpenChange={setShowShortcuts} />
     </div>
   )
 }

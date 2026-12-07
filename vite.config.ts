@@ -19,7 +19,17 @@ export default defineConfig({
           build: {
             outDir: '../../dist-electron/main',
             rollupOptions: {
-              external: ['electron', 'pdf-lib'],
+              // 【FEAT-14】签名依赖为纯 JS，随 node_modules 走运行时 require，
+              // 与 pdf-lib 一并 external，避免打进主进程 bundle
+              external: [
+                'electron',
+                'pdf-lib',
+                'node-forge',
+                '@signpdf/signpdf',
+                '@signpdf/signer-p12',
+                '@signpdf/placeholder-pdf-lib',
+                '@signpdf/utils',
+              ],
             },
           },
         },

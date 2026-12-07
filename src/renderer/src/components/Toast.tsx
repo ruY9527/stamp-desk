@@ -4,6 +4,7 @@
  */
 
 import { useEffect, useState } from 'react'
+import { CheckCircle2, XCircle, Info, AlertTriangle, X } from 'lucide-react'
 
 type ToastType = 'success' | 'error' | 'info' | 'warning'
 
@@ -49,11 +50,12 @@ const styles: Record<ToastType, string> = {
   warning: 'bg-amber-500 text-white border-amber-600',
 }
 
-const icons: Record<ToastType, string> = {
-  success: '✓',
-  error: '✕',
-  info: 'ℹ',
-  warning: '!',
+/** 【FEAT-15】Toast 类型图标统一使用 Lucide */
+const icons: Record<ToastType, typeof CheckCircle2> = {
+  success: CheckCircle2,
+  error: XCircle,
+  info: Info,
+  warning: AlertTriangle,
 }
 
 /** 挂载在 App 根部的 Toast 容器 */
@@ -76,14 +78,17 @@ export function ToastContainer() {
           className={`pointer-events-auto flex items-center gap-2 px-4 py-2.5 rounded-lg shadow-lg border text-sm max-w-sm ${styles[item.type]}`}
           role="status"
         >
-          <span className="font-bold text-base leading-none">{icons[item.type]}</span>
+          {(() => {
+            const Icon = icons[item.type]
+            return <Icon size={17} className="shrink-0" />
+          })()}
           <span className="flex-1 break-words">{item.message}</span>
           <button
             className="ml-1 text-white/80 hover:text-white leading-none"
             onClick={() => dismiss(item.id)}
             title="关闭"
           >
-            ×
+            <X size={14} />
           </button>
         </div>
       ))}

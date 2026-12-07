@@ -4,20 +4,54 @@
  */
 
 import { useState } from 'react'
+import { Pencil, Scissors, Download, Upload, Sparkles, Search, X, CalendarDays, PenLine, Star } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
+import { StampCutoutModal } from './StampCutoutModal'
+import { StampGeneratorModal } from './StampGeneratorModal'
+import { DateStampModal } from './DateStampModal'
+import { SignaturePadModal } from './SignaturePadModal'
+import { WatermarkPanel } from './WatermarkPanel'
 import type { StampConfig, CrossPageStampConfig } from '@shared/index'
+
+/** 【FEAT-07】预设分类筛选标签 */
+const CATEGORY_FILTERS = ['全部', '公章', '财务', '签名', '未分类']
+
+/** 【FEAT-07】按名称关键词自动推断分类 */
+function categoryForName(name: string): string {
+  if (/公章|公司|合同|章/.test(name)) return '公章'
+  if (/财务|发票|银行|税/.test(name)) return '财务'
+  if (/签名|签字|手写|姓名/.test(name)) return '签名'
+  return '未分类'
+}
+
+/** 【FEAT-07】点击分类标签时循环切换到下一个分类 */
+function nextCategory(current: string | undefined): string {
+  const order = ['公章', '财务', '签名', '未分类']
+  const idx = order.indexOf(current || '未分类')
+  return order[(idx + 1) % order.length]
+}
+
+interface CutoutTarget {
+  base64: string
+  mimeType: string
+  name: string
+  replaceId?: string
+}
 
 export function StampPanel() {
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const selectedStampId = useStampStore((s) => s.selectedStampId)
   const selectStamp = useStampStore((s) => s.selectStamp)
   const addStampConfig = useStampStore((s) => s.addStampConfig)
+  const setStampConfigs = useStampStore((s) => s.setStampConfigs)
+  const updateStampConfig = useStampStore((s) => s.updateStampConfig)
   const removeStampConfig = useStampStore((s) => s.removeStampConfig)
   const templates = useStampStore((s) => s.templates)
+  const setTemplates = useStampStore((s) => s.setTemplates)
   const loadFromTemplate = useStampStore((s) => s.loadFromTemplate)
   const deleteTemplate = useStampStore((s) => s.deleteTemplate)
   const defaultTemplateId = useStampStore((s) => s.defaultTemplateId)
@@ -27,11 +61,23 @@ export function StampPanel() {
   const removeCrossPageStamp = useStampStore((s) => s.removeCrossPageStamp)
   const updateCrossPageStamp = useStampStore((s) => s.updateCrossPageStamp)
   const pdfFile = useStampStore((s) => s.pdfFile)
+  const placeStamp = useStampStore((s) => s.placeStamp)
+  const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
 
-  const [activeTab, setActiveTab] = useState<'stamps' | 'templates' | 'crosspage'>('stamps')
+  const [activeTab, setActiveTab] = useState<'stamps' | 'templates' | 'crosspage' | 'watermark'>('stamps')
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null)
   const [editingTemplateName, setEditingTemplateName] = useState('')
   const [viewingTemplateId, setViewingTemplateId] = useState<string | null>(null)
+  // 【FEAT-07】搜索 / 分类筛选 / 重命名 / 弹窗状态
+  const [searchText, setSearchText] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('全部')
+  const [renamingStampId, setRenamingStampId] = useState<string | null>(null)
+  const [renamingStampName, setRenamingStampName] = useState('')
+  const [cutoutTarget, setCutoutTarget] = useState<CutoutTarget | null>(null)
+  const [showGenerator, setShowGenerator] = useState(false)
+  // 【FEAT-13】日期章 / 手写签名弹窗
+  const [showDateStamp, setShowDateStamp] = useState(false)
+  const [showSignaturePad, setShowSignaturePad] = useState(false)
 
   /** 添加印章(从文件选择)：BUG-07 按真实 MIME 类型记录并解码 */
   const handleAddStamp = async () => {
@@ -55,6 +101,9 @@ export function StampPanel() {
         mimeType,
         defaultWidth: width,
         defaultHeight: height,
+        // 【FEAT-07/02】新增可选字段：默认分类与物理尺寸（旧数据无此字段时按 40mm 兜底）
+        category: '未分类',
+        createdAt: Date.now(),
       }
 
       addStampConfig(config)
@@ -63,6 +112,72 @@ export function StampPanel() {
       console.error('添加印章失败:', err)
       toast.error('添加印章失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
+  }
+
+  /** 【FEAT-05】选择图片进入抠图弹窗（不直接保存原图） */
+  const handleAddStampForCutout = async () => {
+    const filePath = await window.electronAPI.selectStamp()
+    if (!filePath) return
+    try {
+      const buffer = await window.electronAPI.readFile(filePath)
+      const base64 = arrayBufferToBase64(buffer)
+      const mimeType = detectImageMimeType(base64)
+      setCutoutTarget({
+        base64,
+        mimeType,
+        name: filePath.split(/[/\\]/).pop() || '实拍印章',
+      })
+    } catch (err) {
+      toast.error('读取图片失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  /** 【FEAT-07】导出印章库 + 模板备份 */
+  const handleExportBundle = async () => {
+    const saved = await window.electronAPI.exportBundle()
+    if (saved) toast.success(`备份已导出：${saved}`)
+  }
+
+  /** 【FEAT-07】导入备份（合并去重） */
+  const handleImportBundle = async () => {
+    const filePath = await window.electronAPI.selectBundle()
+    if (!filePath) return
+    try {
+      const result = await window.electronAPI.importBundle(filePath)
+      // 重新加载印章库与模板到 store
+      const [freshStamps, freshTemplates] = await Promise.all([
+        window.electronAPI.loadStamps(),
+        window.electronAPI.listTemplates(),
+      ])
+      setStampConfigs(freshStamps)
+      setTemplates(freshTemplates)
+      toast.success(`导入完成：新增 ${result.stamps} 枚印章、${result.templates} 个模板`)
+    } catch (err) {
+      toast.error('导入失败：' + (err instanceof Error ? err.message : '文件格式错误'))
+    }
+  }
+
+  /** 【FEAT-07】开始重命名印章 */
+  const handleStartRenameStamp = (config: StampConfig) => {
+    setRenamingStampId(config.id)
+    setRenamingStampName(config.name)
+  }
+
+  /** 【FEAT-07】保存印章重命名 */
+  const handleSaveRenameStamp = (id: string) => {
+    const name = renamingStampName.trim()
+    if (name) updateStampConfig(id, { name })
+    setRenamingStampId(null)
+  }
+
+  /** 【FEAT-07】从已有印章进入抠图（覆盖原图） */
+  const handleCutoutExisting = (config: StampConfig) => {
+    setCutoutTarget({
+      base64: config.imageBase64,
+      mimeType: config.mimeType || 'image/png',
+      name: config.name,
+      replaceId: config.id,
+    })
   }
 
   /** 删除模板（BUG-14：非阻塞确认） */
@@ -116,6 +231,42 @@ export function StampPanel() {
     setEditingTemplateId(null)
   }
 
+  /** 【FEAT-13】日期章放置到当前页：先建配置再按 40mm 物理宽度放置到右下 */
+  const handleDateStampPlace = (base64: string, width: number, height: number) => {
+    const config: StampConfig = {
+      id: generateId(),
+      name: `日期章_${Date.now()}`,
+      imageBase64: base64,
+      mimeType: 'image/png',
+      defaultWidth: width,
+      defaultHeight: height,
+      defaultWidthMm: 40,
+      category: '公章',
+      createdAt: Date.now(),
+    }
+    addStampConfig(config)
+    const pageW = currentPageSizePt.widthPt || 595.28
+    const pageH = currentPageSizePt.heightPt || 841.89
+    // 40mm 对应物理宽度，换算为页面归一化比例
+    const normW = Math.min(0.4, (40 * 2.83464567) / pageW)
+    const normH = (normW * pageW * (height / width)) / pageH
+    placeStamp(currentPageSafe(), {
+      stampConfigId: config.id,
+      position: {
+        x: clamp(0.95 - normW, 0, 1),
+        y: clamp(0.92 - normH, 0, 1),
+        width: normW,
+        height: normH,
+        rotation: 0,
+        pageIndex: currentPageSafe(),
+        opacity: 1,
+      },
+    })
+  }
+
+  /** 当前页码（未打开 PDF 时为 0） */
+  const currentPageSafe = () => useStampStore.getState().currentPage
+
   /** 添加骑缝章（BUG-01：补唯一 id，参数走编辑控件） */
   const handleAddCrossPageStamp = () => {
     if (!selectedStampId || !pdfFile) return
@@ -130,7 +281,7 @@ export function StampPanel() {
     setActiveTab('crosspage')
   }
 
-  /** BUG-01：更新骑缝章参数（夹取到 0-1，页码夹取到合法范围） */
+  /** BUG-01 / FEAT-01：更新骑缝章参数（夹取到 0-1，页码夹取到合法范围） */
   const handleUpdateCrossPage = (
     id: string,
     patch: Partial<CrossPageStampConfig>
@@ -139,6 +290,7 @@ export function StampPanel() {
     const normalized: Partial<CrossPageStampConfig> = { ...patch }
     if (patch.heightPercent != null) normalized.heightPercent = clamp(patch.heightPercent, 0.05, 1)
     if (patch.topPercent != null) normalized.topPercent = clamp(patch.topPercent, 0, 1)
+    if (patch.opacity != null) normalized.opacity = clamp(patch.opacity, 0.1, 1)
     if (patch.startPage != null) normalized.startPage = Math.round(clamp(patch.startPage, 0, maxPage))
     if (patch.endPage != null) normalized.endPage = Math.round(clamp(patch.endPage, 0, maxPage))
     updateCrossPageStamp(id, normalized)
@@ -152,11 +304,12 @@ export function StampPanel() {
           { key: 'stamps', label: '印章库' },
           { key: 'templates', label: '模板' },
           { key: 'crosspage', label: '骑缝章' },
+          { key: 'watermark', label: '水印' },
         ].map((tab) => (
           <button
             key={tab.key}
             onClick={() => setActiveTab(tab.key as typeof activeTab)}
-            className={`flex-1 py-2 text-sm font-medium transition-colors ${
+            className={`flex-1 py-2 text-xs font-medium transition-colors ${
               activeTab === tab.key
                 ? 'text-blue-600 border-b-2 border-blue-600'
                 : 'text-gray-500 hover:text-gray-700'
@@ -172,62 +325,173 @@ export function StampPanel() {
         {/* 印章库 */}
         {activeTab === 'stamps' && (
           <div className="space-y-3">
-            <button
-              onClick={handleAddStamp}
-              className="w-full py-2 border-2 border-dashed border-gray-300 rounded-lg text-sm text-gray-500 hover:border-blue-400 hover:text-blue-500 transition-colors"
-            >
-              + 添加印章图片
-            </button>
+            {/* 【FEAT-07】搜索框 */}
+            <div className="relative">
+              <Search size={14} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="搜索印章名称…"
+                className="w-full pl-7 pr-7 py-1.5 text-xs border border-gray-200 rounded-lg outline-none focus:border-blue-400"
+              />
+              {searchText && (
+                <button onClick={() => setSearchText('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400">
+                  <X size={13} />
+                </button>
+              )}
+            </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              {stampConfigs.map((config) => (
-                <div
-                  key={config.id}
-                  onClick={() =>
-                    selectStamp(selectedStampId === config.id ? null : config.id)
-                  }
-                  className={`relative p-2 border rounded-lg cursor-pointer transition-all group ${
-                    selectedStampId === config.id
-                      ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-200'
-                      : 'border-gray-200 hover:border-gray-300'
+            {/* 【FEAT-07】分类筛选标签 */}
+            <div className="flex flex-wrap gap-1">
+              {CATEGORY_FILTERS.map((cat) => (
+                <button
+                  key={cat}
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`px-2 py-0.5 text-xs rounded-full border transition-colors ${
+                    categoryFilter === cat
+                      ? 'bg-blue-500 text-white border-blue-500'
+                      : 'bg-white text-gray-500 border-gray-200 hover:border-blue-300'
                   }`}
                 >
-                  <img
-                    src={toImageDataUrl(config.imageBase64, config.mimeType)}
-                    alt={config.name}
-                    className="w-full aspect-square object-contain"
-                    draggable={false}
-                  />
-                  <p className="text-xs text-gray-600 mt-1 truncate">{config.name}</p>
-                  {/* 删除按钮：BUG-14 非阻塞提示 */}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      // 检查是否有模板引用此印章（含骑缝章引用）
-                      const referencingTemplates = templates.filter((tpl) =>
-                        tpl.stamps.some((s) => s.stampConfigId === config.id) ||
-                        (tpl.crossPageStamps || []).some((c) => c.stampConfigId === config.id)
-                      )
-                      if (referencingTemplates.length > 0) {
-                        const names = referencingTemplates.map((t) => `"${t.name}"`).join('、')
-                        toast.warning(`无法删除，该印章被以下模板引用：${names}；请先删除相关模板`)
-                        return
-                      }
-                      removeStampConfig(config.id)
-                      toast.info('印章已删除')
-                    }}
-                    className="absolute top-1 right-1 w-5 h-5 bg-red-500 text-white rounded-full text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 hover:opacity-100 shadow"
-                  >
-                    ×
-                  </button>
-                </div>
+                  {cat}
+                </button>
               ))}
             </div>
 
+            {/* 【FEAT-06/05】添加 / 生成 / 抠图 入口 */}
+            <div className="grid grid-cols-3 gap-1.5">
+              <button onClick={handleAddStamp} className="py-1.5 text-xs border border-dashed border-gray-300 rounded text-gray-500 hover:border-blue-400 hover:text-blue-500">
+                + 图片
+              </button>
+              <button onClick={() => setShowGenerator(true)} className="py-1.5 text-xs border border-blue-200 rounded text-blue-600 hover:bg-blue-50 flex items-center justify-center gap-0.5">
+                <Sparkles size={12} /> 生成
+              </button>
+              <button
+                onClick={handleAddStampForCutout}
+                className="py-1.5 text-xs border border-emerald-200 rounded text-emerald-600 hover:bg-emerald-50 flex items-center justify-center gap-0.5"
+              >
+                <Scissors size={12} /> 抠图
+              </button>
+            </div>
+
+            {/* 【FEAT-13】日期章 / 手写签名入口 */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={() => setShowDateStamp(true)}
+                className="py-1.5 text-xs border border-amber-200 rounded text-amber-600 hover:bg-amber-50 flex items-center justify-center gap-0.5"
+              >
+                <CalendarDays size={12} /> 日期章
+              </button>
+              <button
+                onClick={() => setShowSignaturePad(true)}
+                className="py-1.5 text-xs border border-purple-200 rounded text-purple-600 hover:bg-purple-50 flex items-center justify-center gap-0.5"
+              >
+                <PenLine size={12} /> 手写签名
+              </button>
+            </div>
+
+            {/* 【FEAT-07】备份导出 / 导入 */}
+            <div className="flex gap-1.5">
+              <button onClick={handleExportBundle} className="flex-1 py-1.5 text-xs border border-gray-200 rounded text-gray-600 hover:bg-gray-50 flex items-center justify-center gap-1">
+                <Download size={12} /> 导出备份
+              </button>
+              <button onClick={handleImportBundle} className="flex-1 py-1.5 text-xs border border-gray-200 rounded text-gray-600 hover:bg-gray-50 flex items-center justify-center gap-1">
+                <Upload size={12} /> 导入备份
+              </button>
+            </div>
+
+            {/* 印章网格（按搜索 + 分类过滤） */}
+            <div className="grid grid-cols-2 gap-2">
+              {stampConfigs
+                .filter((c) => (searchText ? c.name.toLowerCase().includes(searchText.toLowerCase()) : true))
+                .filter((c) => {
+                  if (categoryFilter === '全部') return true
+                  const cat = c.category || '未分类'
+                  return cat === categoryFilter || (categoryFilter === '未分类' && !c.category)
+                })
+                .map((config) => (
+                  <div
+                    key={config.id}
+                    onClick={() =>
+                      selectStamp(selectedStampId === config.id ? null : config.id)
+                    }
+                    className={`relative p-2 border rounded-lg cursor-pointer transition-all group ${
+                      selectedStampId === config.id
+                        ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-200'
+                        : 'border-gray-200 hover:border-gray-300'
+                    }`}
+                  >
+                    {renamingStampId === config.id ? (
+                      <input
+                        value={renamingStampName}
+                        onChange={(e) => setRenamingStampName(e.target.value)}
+                        onBlur={() => handleSaveRenameStamp(config.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSaveRenameStamp(config.id)
+                          if (e.key === 'Escape') setRenamingStampId(null)
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        autoFocus
+                        className="w-full text-xs border border-blue-400 rounded px-1 outline-none"
+                      />
+                    ) : (
+                      <img
+                        src={toImageDataUrl(config.imageBase64, config.mimeType)}
+                        alt={config.name}
+                        className="w-full aspect-square object-contain"
+                        draggable={false}
+                      />
+                    )}
+                    <p className="text-xs text-gray-600 mt-1 truncate">{config.name}</p>
+                    {/* 【FEAT-07】分类标签 */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        updateStampConfig(config.id, { category: nextCategory(config.category) })
+                      }}
+                      className="absolute bottom-1 left-1 text-[10px] px-1 py-0.5 rounded bg-gray-100 text-gray-500 hover:bg-blue-100"
+                      title="点击切换分类"
+                    >
+                      {config.category || '未分类'}
+                    </button>
+                    {/* 操作按钮组：重命名 / 抠图 / 删除 */}
+                    <div className="absolute top-1 right-1 flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button onClick={(e) => { e.stopPropagation(); handleStartRenameStamp(config) }} className="w-5 h-5 bg-white text-blue-500 rounded-full text-xs flex items-center justify-center shadow" title="重命名">
+                        <Pencil size={11} />
+                      </button>
+                      <button onClick={(e) => { e.stopPropagation(); handleCutoutExisting(config) }} className="w-5 h-5 bg-white text-emerald-500 rounded-full text-xs flex items-center justify-center shadow" title="抠图去底">
+                        <Scissors size={11} />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          const referencingTemplates = templates.filter((tpl) =>
+                            tpl.stamps.some((s) => s.stampConfigId === config.id) ||
+                            (tpl.crossPageStamps || []).some((c) => c.stampConfigId === config.id)
+                          )
+                          if (referencingTemplates.length > 0) {
+                            const names = referencingTemplates.map((t) => `"${t.name}"`).join('、')
+                            toast.warning(`无法删除，该印章被以下模板引用：${names}；请先删除相关模板`)
+                            return
+                          }
+                          removeStampConfig(config.id)
+                          toast.info('印章已删除')
+                        }}
+                        className="w-5 h-5 bg-red-500 text-white rounded-full text-xs flex items-center justify-center shadow"
+                        title="删除"
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+
+            {stampConfigs.length === 0 && (
+              <p className="text-xs text-gray-400 text-center py-4">印章库为空，请先添加或生成印章</p>
+            )}
             {stampConfigs.length > 0 && (
-              <p className="text-xs text-gray-400 text-center">
-                点击选中印章，然后在PDF上点击放置
-              </p>
+              <p className="text-xs text-gray-400 text-center">点击选中印章，然后在PDF上点击放置</p>
             )}
           </div>
         )}
@@ -270,7 +534,9 @@ export function StampPanel() {
                         ` · ${tpl.crossPageStamps.length} 个骑缝章`} ·{' '}
                       {new Date(tpl.createdAt).toLocaleDateString()}
                       {defaultTemplateId === tpl.id && (
-                        <span className="ml-1 text-amber-600">★ 默认</span>
+                        <span className="ml-1 inline-flex items-center gap-0.5 text-amber-600">
+                          <Star size={11} fill="currentColor" /> 默认
+                        </span>
                       )}
                     </p>
                     <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -386,7 +652,10 @@ export function StampPanel() {
                     : 'border border-gray-300 text-gray-600 hover:bg-gray-50'
                 }`}
               >
-                {defaultTemplateId === tpl.id ? '★ 默认模板 (点击取消)' : '设为默认模板'}
+                <span className="inline-flex items-center gap-1">
+                  <Star size={12} fill={defaultTemplateId === tpl.id ? 'currentColor' : 'none'} />
+                  {defaultTemplateId === tpl.id ? '默认模板 (点击取消)' : '设为默认模板'}
+                </span>
               </button>
 
               <button
@@ -496,33 +765,75 @@ export function StampPanel() {
                     />
                   </label>
 
-                  {/* BUG-01：页码范围（0 基，留空表示全部页） */}
-                  <div className="flex items-center gap-2 text-xs text-gray-600">
-                    <span className="w-14">页码范围</span>
+                  {/* 【FEAT-01】透明度 */}
+                  <label className="block text-xs text-gray-600">
+                    <div className="flex justify-between">
+                      <span>透明度</span>
+                      <span>{Math.round((cps.opacity ?? 1) * 100)}%</span>
+                    </div>
                     <input
-                      type="number"
-                      min={0}
-                      max={maxPage}
-                      value={cps.startPage ?? 0}
+                      type="range"
+                      min={0.1}
+                      max={1}
+                      step={0.05}
+                      value={cps.opacity ?? 1}
                       onChange={(e) =>
-                        handleUpdateCrossPage(cps.id, { startPage: Number(e.target.value) })
+                        handleUpdateCrossPage(cps.id, { opacity: Number(e.target.value) })
                       }
-                      className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
-                      title="起始页（从1开始显示）"
+                      className="w-full"
                     />
-                    <span>至</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={maxPage}
-                      value={cps.endPage ?? maxPage}
+                  </label>
+
+                  {/* 【FEAT-01】页码范围模式 */}
+                  <label className="flex items-center gap-2 text-xs text-gray-600">
+                    <span className="w-14">应用范围</span>
+                    <select
+                      value={cps.pageRangeMode ?? (
+                        cps.startPage != null || cps.endPage != null ? 'custom' : 'all'
+                      )}
                       onChange={(e) =>
-                        handleUpdateCrossPage(cps.id, { endPage: Number(e.target.value) })
+                        handleUpdateCrossPage(cps.id, {
+                          pageRangeMode: e.target.value as CrossPageStampConfig['pageRangeMode'],
+                        })
                       }
-                      className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
-                      title="结束页（从1开始显示）"
-                    />
-                  </div>
+                      className="flex-1 border border-gray-200 rounded px-1 py-0.5 text-xs"
+                    >
+                      <option value="all">全部页</option>
+                      <option value="skipFirst">跳过首页</option>
+                      <option value="skipFirstAndLast">跳过首尾页</option>
+                      <option value="custom">自定义</option>
+                    </select>
+                  </label>
+
+                  {/* 【FEAT-01】自定义页码范围（0 基，仅 custom 模式显示） */}
+                  {(cps.pageRangeMode ?? (cps.startPage != null || cps.endPage != null ? 'custom' : 'all')) === 'custom' && (
+                    <div className="flex items-center gap-2 text-xs text-gray-600">
+                      <span className="w-14">页码范围</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={maxPage}
+                        value={cps.startPage ?? 0}
+                        onChange={(e) =>
+                          handleUpdateCrossPage(cps.id, { startPage: Number(e.target.value) })
+                        }
+                        className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
+                        title="起始页（从1开始显示）"
+                      />
+                      <span>至</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={maxPage}
+                        value={cps.endPage ?? maxPage}
+                        onChange={(e) =>
+                          handleUpdateCrossPage(cps.id, { endPage: Number(e.target.value) })
+                        }
+                        className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
+                        title="结束页（从1开始显示）"
+                      />
+                    </div>
+                  )}
                 </div>
               )
             })}
@@ -534,7 +845,20 @@ export function StampPanel() {
             )}
           </div>
         )}
+        {/* 【FEAT-13】水印设置 */}
+        {activeTab === 'watermark' && <WatermarkPanel />}
       </div>
+
+      {/* 【FEAT-05/06】抠图 / 生成器弹窗 */}
+      {cutoutTarget && (
+        <StampCutoutModal source={cutoutTarget} onClose={() => setCutoutTarget(null)} />
+      )}
+      {showGenerator && <StampGeneratorModal onClose={() => setShowGenerator(false)} />}
+      {/* 【FEAT-13】日期章 / 手写签名弹窗 */}
+      {showDateStamp && (
+        <DateStampModal onClose={() => setShowDateStamp(false)} onPlace={handleDateStampPlace} />
+      )}
+      {showSignaturePad && <SignaturePadModal onClose={() => setShowSignaturePad(false)} />}
     </div>
   )
 }

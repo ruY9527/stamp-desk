@@ -1,0 +1,222 @@
+/**
+ * 【FEAT-02/04】印章属性栏
+ * 当画布上选中印章（selectedPlacedStampId）时，在预览区上方显示：
+ * - 物理尺寸 mm 预设与宽高输入（Canvas 无关，纯 pt↔mm 换算）
+ * - 透明度滑块、旋转角度输入
+ * - 水平/垂直居中、复制到所有页/奇数页/偶数页
+ * - 复制 / 粘贴 / 撤销 / 重做
+ *
+ * 所有尺寸输入以 mm 为单位，内部经 mmSizeToNormalized 换算为归一化比例，
+ * 保证与页面物理尺寸（A4=210×297mm）一致，且旧版无 mm 字段数据不受影响。
+ */
+
+import { AlignCenter, AlignCenterVertical, Copy, Clipboard, Undo2, Redo2 } from 'lucide-react'
+import { useStampStore } from '../stores/useStampStore'
+import {
+  STAMP_SIZE_PRESETS,
+  mmSizeToNormalized,
+  normalizedSizeToMm,
+} from '../../../core/pdfMath'
+
+export function PropertyBar() {
+  const selectedPlacedStampId = useStampStore((s) => s.selectedPlacedStampId)
+  const pageStamps = useStampStore((s) => s.pageStamps)
+  const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
+  const updateSelectedStamp = useStampStore((s) => s.updateSelectedStamp)
+  const centerSelectedStamp = useStampStore((s) => s.centerSelectedStamp)
+  const duplicateSelectedToPages = useStampStore((s) => s.duplicateSelectedToPages)
+  const copySelectedStamp = useStampStore((s) => s.copySelectedStamp)
+  const pasteStamp = useStampStore((s) => s.pasteStamp)
+  const undo = useStampStore((s) => s.undo)
+  const redo = useStampStore((s) => s.redo)
+  const canUndo = useStampStore((s) => s.past.length > 0)
+  const canRedo = useStampStore((s) => s.future.length > 0)
+
+  // 定位选中印章（跨页查找，selectedPlacedStampId 为全局唯一）
+  let selected: (typeof pageStamps)[number] extends Array<infer T> ? T | undefined : never
+  for (const list of Object.values(pageStamps)) {
+    const hit = list.find((s) => s.id === selectedPlacedStampId)
+    if (hit) {
+      selected = hit
+      break
+    }
+  }
+  const pos = selected?.position
+
+  // 当前归一化尺寸 → mm（A4 缩放后仍显示真实物理尺寸）
+  const sizeMm = pos
+    ? normalizedSizeToMm(pos.width, pos.height, currentPageSizePt.widthPt, currentPageSizePt.heightPt)
+    : { widthMm: 0, heightMm: 0 }
+
+  /** 修改 mm 宽高：换算回归一化比例写入 store */
+  const setSizeMm = (widthMm: number, heightMm: number) => {
+    if (!widthMm || !heightMm) return
+    const norm = mmSizeToNormalized(
+      Math.max(1, widthMm),
+      Math.max(1, heightMm),
+      currentPageSizePt.widthPt,
+      currentPageSizePt.heightPt
+    )
+    updateSelectedStamp({ width: Math.min(1, norm.width), height: Math.min(1, norm.height) })
+  }
+
+  /** 应用物理尺寸预设 */
+  const applyPreset = (widthMm: number, heightMm: number) => setSizeMm(widthMm, heightMm)
+
+  return (
+    <div className="flex flex-wrap items-center gap-3 px-3 py-2 bg-white border-b border-gray-200 text-xs">
+      {/* 撤销/重做：未选中印章时同样可用 */}
+      <div className="flex items-center gap-1 border-r border-gray-200 pr-3">
+        <button
+          onClick={undo}
+          disabled={!canUndo}
+          title="撤销 (Ctrl+Z)"
+          className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
+        >
+          <Undo2 size={15} />
+        </button>
+        <button
+          onClick={redo}
+          disabled={!canRedo}
+          title="重做 (Ctrl+Shift+Z)"
+          className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
+        >
+          <Redo2 size={15} />
+        </button>
+      </div>
+
+      {/* 复制/粘贴 */}
+      <div className="flex items-center gap-1 border-r border-gray-200 pr-3">
+        <button
+          onClick={copySelectedStamp}
+          disabled={!pos}
+          title="复制 (Ctrl+C)"
+          className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
+        >
+          <Copy size={15} />
+        </button>
+        <button
+          onClick={pasteStamp}
+          title="粘贴 (Ctrl+V)"
+          className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
+        >
+          <Clipboard size={15} />
+        </button>
+      </div>
+
+      {!pos ? (
+        <span className="text-gray-400">点击画布上的印章以编辑属性</span>
+      ) : (
+        <>
+          {/* 【FEAT-02】物理尺寸预设 */}
+          <select
+            value=""
+            onChange={(e) => {
+              const [w, h] = e.target.value.split('x').map(Number)
+              if (w && h) applyPreset(w, h)
+            }}
+            title="物理尺寸预设"
+            className="border border-gray-200 rounded px-1.5 py-1 text-xs"
+          >
+            <option value="">尺寸预设</option>
+            {STAMP_SIZE_PRESETS.map((p) => (
+              <option key={p.label} value={`${p.widthMm}x${p.heightMm}`}>
+                {p.label} ({p.widthMm}×{p.heightMm}mm)
+              </option>
+            ))}
+          </select>
+
+          {/* mm 宽高输入 */}
+          <label className="flex items-center gap-1 text-gray-600">
+            宽
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={Math.round(sizeMm.widthMm)}
+              onChange={(e) => setSizeMm(Number(e.target.value), sizeMm.heightMm)}
+              className="w-14 border border-gray-200 rounded px-1 py-0.5"
+            />
+            mm
+          </label>
+          <label className="flex items-center gap-1 text-gray-600">
+            高
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={Math.round(sizeMm.heightMm)}
+              onChange={(e) => setSizeMm(sizeMm.widthMm, Number(e.target.value))}
+              className="w-14 border border-gray-200 rounded px-1 py-0.5"
+            />
+            mm
+          </label>
+
+          {/* 透明度 */}
+          <label className="flex items-center gap-1 text-gray-600">
+            透明度
+            <input
+              type="range"
+              min={0.1}
+              max={1}
+              step={0.05}
+              value={pos.opacity ?? 1}
+              onChange={(e) => updateSelectedStamp({ opacity: Number(e.target.value) })}
+              className="w-20"
+            />
+            <span>{Math.round((pos.opacity ?? 1) * 100)}%</span>
+          </label>
+
+          {/* 旋转角度 */}
+          <label className="flex items-center gap-1 text-gray-600">
+            旋转
+            <input
+              type="number"
+              min={0}
+              max={359}
+              step={1}
+              value={Math.round(pos.rotation)}
+              onChange={(e) => updateSelectedStamp({ rotation: Number(e.target.value) % 360 })}
+              className="w-14 border border-gray-200 rounded px-1 py-0.5"
+            />
+            °
+          </label>
+
+          {/* 居中 */}
+          <div className="flex items-center gap-1 border-l border-gray-200 pl-3">
+            <button
+              onClick={() => centerSelectedStamp('h')}
+              title="水平居中"
+              className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"
+            >
+              <AlignCenter size={15} />
+            </button>
+            <button
+              onClick={() => centerSelectedStamp('v')}
+              title="垂直居中"
+              className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"
+            >
+              <AlignCenterVertical size={15} />
+            </button>
+          </div>
+
+          {/* 【FEAT-04】复制到多页 */}
+          <select
+            value=""
+            onChange={(e) => {
+              const v = e.target.value
+              if (v === 'all' || v === 'odd' || v === 'even') duplicateSelectedToPages(v)
+            }}
+            title="复制到多页"
+            className="border border-gray-200 rounded px-1.5 py-1 text-xs"
+          >
+            <option value="">复制到...</option>
+            <option value="all">所有页</option>
+            <option value="odd">奇数页</option>
+            <option value="even">偶数页</option>
+          </select>
+        </>
+      )}
+    </div>
+  )
+}

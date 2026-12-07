@@ -10,9 +10,12 @@
 import { app, BrowserWindow } from 'electron'
 import { createWindow, setupDockIcon } from './window'
 import { registerIpcHandlers } from './ipc/registerHandlers'
+import { logService } from './services/logService'
 
 /** 应用就绪后创建窗口 */
 app.whenReady().then(() => {
+  // 【FEAT-16】日志服务尽早初始化：清理旧日志 + 捕获进程级异常
+  logService.init()
   setupDockIcon()
   registerIpcHandlers()
   createWindow()

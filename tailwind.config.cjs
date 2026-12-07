@@ -1,5 +1,7 @@
 /** @type {import('tailwindcss').Config} */
 module.exports = {
+  // 【FEAT-15】暗黑模式采用 class 策略，由主题 hook 在 <html> 上切换 dark 类
+  darkMode: 'class',
   content: ['./src/renderer/index.html', './src/renderer/src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {

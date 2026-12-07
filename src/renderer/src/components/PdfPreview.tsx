@@ -9,6 +9,8 @@ import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
+import { resolveCrossPageIndices } from '../../../core/pdfMath'
+import { watermarkPreviewStyle } from '../utils/watermarkDraw'
 import type { CrossPageStampConfig } from '@shared/index'
 
 // 设置pdf.js worker
@@ -29,6 +31,12 @@ export function PdfPreview() {
   const pageStamps = useStampStore((s) => s.pageStamps)
   const crossPageStamps = useStampStore((s) => s.crossPageStamps)
   const pdfFile = useStampStore((s) => s.pdfFile)
+  const setCurrentPageSizePt = useStampStore((s) => s.setCurrentPageSizePt)
+  const selectPlacedStamp = useStampStore((s) => s.selectPlacedStamp)
+  // 【FEAT-13】水印预览 / 【FEAT-11】视口尺寸与 Ctrl+滚轮缩放
+  const watermark = useStampStore((s) => s.watermark)
+  const setPreviewViewport = useStampStore((s) => s.setPreviewViewport)
+  const setZoom = useStampStore((s) => s.setZoom)
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
   // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
@@ -81,6 +89,10 @@ export function PdfPreview() {
         // 覆盖层统一使用 CSS 逻辑尺寸，避免高分屏下坐标偏移（BUG-12）
         setCanvasSize({ width: cssViewport.width, height: cssViewport.height })
 
+        // 【FEAT-02】同步当前页原始点数尺寸（PDF 1pt=1/72inch），供 mm 物理尺寸换算
+        const ptViewport = page.getViewport({ scale: 1 })
+        setCurrentPageSizePt({ widthPt: ptViewport.width, heightPt: ptViewport.height })
+
         renderTask = page.render({
           canvasContext: context,
           viewport: renderViewport,
@@ -107,10 +119,40 @@ export function PdfPreview() {
     }
   }, [pdfDoc, currentPage, zoom])
 
+  // 【FEAT-11】监听容器尺寸变化，供工具栏「适应宽/高」计算缩放比例
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const update = () => setPreviewViewport({ width: el.clientWidth, height: el.clientHeight })
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [setPreviewViewport])
+
+  /** 【FEAT-11】Ctrl/Cmd + 滚轮缩放，阻止浏览器默认缩放 */
+  const handleWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      const delta = e.deltaY > 0 ? -0.1 : 0.1
+      setZoom(Math.max(0.25, Math.min(3, useStampStore.getState().zoom + delta)))
+    },
+    [setZoom]
+  )
+
+  // 【FEAT-13】水印预览样式（CSS 平铺），文字经 Canvas 转 PNG 后作为背景图
+  const watermarkStyle = watermark.enabled ? watermarkPreviewStyle(watermark) : null
+
   /** 点击PDF页面放置印章：按 canvas 实际像素比例计算尺寸，修正非正方形页面变形（BUG-03） */
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!selectedStampId || !canvasRef.current || canvasSize.width <= 0) return
+      // 【FEAT-04】点击空白处取消画布印章选中（点印章本体已被 StampOverlay stopPropagation）
+      if (!selectedStampId) {
+        selectPlacedStamp(null)
+        return
+      }
+      if (!canvasRef.current || canvasSize.width <= 0) return
 
       const rect = canvasRef.current.getBoundingClientRect()
       const x = e.clientX - rect.left
@@ -149,17 +191,25 @@ export function PdfPreview() {
     const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
     if (!config || canvasSize.width <= 0 || !pdfFile || pdfFile.pageCount < 1) return null
 
-    // 页码范围过滤（startPage/endPage 为 0 基）
-    if (cps.startPage != null && currentPage < cps.startPage) return null
-    if (cps.endPage != null && currentPage > cps.endPage) return null
-
     const imgW = config.defaultWidth || 1
     const imgH = config.defaultHeight || 1
     const pageCount = pdfFile.pageCount
 
+    // 【FEAT-01】页码范围过滤：与主进程共用 resolveCrossPageIndices，
+    // 得到实际盖章的页索引（0 基），当前页不在其中则不渲染切片。
+    const targetIndices = resolveCrossPageIndices(pageCount, {
+      pageRangeMode: cps.pageRangeMode,
+      startPage: cps.startPage,
+      endPage: cps.endPage,
+    })
+    if (!targetIndices.includes(currentPage)) return null
+    // 切片序号取当前页在目标页序列中的位置，保证与导出均分切片一致
+    const sliceIndex = targetIndices.indexOf(currentPage)
+    const sliceCount = targetIndices.length
+
     // 与 pdfService.applyCrossPageStamps 完全一致的切片计算
-    const sliceX = Math.floor((currentPage * imgW) / pageCount)
-    const nextX = Math.floor(((currentPage + 1) * imgW) / pageCount)
+    const sliceX = Math.floor((sliceIndex * imgW) / sliceCount)
+    const nextX = Math.floor(((sliceIndex + 1) * imgW) / sliceCount)
     const sliceW = Math.max(1, nextX - sliceX)
 
     const stampHeightPx = cps.heightPercent * canvasSize.height
@@ -184,6 +234,8 @@ export function PdfPreview() {
             height: stampHeightPx,
             left: -((sliceX / imgW) * totalWidthPx),
             top: 0,
+            // 【FEAT-01】骑缝章透明度
+            opacity: cps.opacity ?? 1,
           }}
           draggable={false}
         />
@@ -192,13 +244,26 @@ export function PdfPreview() {
   }
 
   return (
-    <div className="flex-1 overflow-auto bg-gray-100 p-4" ref={containerRef}>
+    <div
+      className="flex-1 overflow-auto bg-gray-100 p-4"
+      ref={containerRef}
+      onWheel={handleWheel}
+    >
       <div className="flex justify-center">
         <div
           className="relative inline-block shadow-lg stamp-drop-zone"
           onClick={handleCanvasClick}
+          style={{ width: canvasSize.width || undefined, height: canvasSize.height || undefined }}
         >
           <canvas ref={canvasRef} className="block bg-white" />
+
+          {/* 【FEAT-13】水印平铺预览层（CSS 背景平铺，导出时由主进程嵌入 PDF） */}
+          {watermarkStyle && canvasSize.width > 0 && (
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{ ...watermarkStyle, opacity: watermark.opacity }}
+            />
+          )}
 
           {/* 渲染中指示器 */}
           {rendering && (

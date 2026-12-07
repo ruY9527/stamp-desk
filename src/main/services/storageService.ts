@@ -10,7 +10,7 @@
 import { app } from 'electron'
 import fs from 'fs/promises'
 import path from 'path'
-import type { StampConfig, StampTemplate } from '../../types'
+import type { StampConfig, StampTemplate, StampBundle, WatchConfig } from '../../types'
 
 /** templateId 白名单：仅字母、数字、下划线、连字符 */
 const TEMPLATE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/
@@ -118,5 +118,78 @@ export async function loadStamps(): Promise<StampConfig[]> {
     return Array.isArray(parsed) ? (parsed as StampConfig[]) : []
   } catch {
     return []
+  }
+}
+
+/**
+ * 【FEAT-07】合并导入备份：按 ID 去重（已存在则跳过），写回本地库。
+ * @returns 实际新增的印章与模板数量
+ */
+export async function importBundle(
+  bundle: StampBundle
+): Promise<{ stamps: number; templates: number }> {
+  // 校验结构
+  if (!bundle || !Array.isArray(bundle.stamps) || !Array.isArray(bundle.templates)) {
+    throw new Error('备份文件格式不正确')
+  }
+  // 合并印章：按 id 去重
+  const currentStamps = await loadStamps()
+  const stampIds = new Set(currentStamps.map((s) => s.id))
+  let addedStamps = 0
+  for (const s of bundle.stamps) {
+    if (!s || typeof s.id !== 'string' || stampIds.has(s.id)) continue
+    currentStamps.push(s)
+    stampIds.add(s.id)
+    addedStamps++
+  }
+  if (addedStamps > 0) await saveStamps(currentStamps)
+
+  // 合并模板：按 id 去重，逐个写文件（复用路径安全校验）
+  let addedTemplates = 0
+  for (const t of bundle.templates) {
+    if (!t || typeof t.id !== 'string' || !TEMPLATE_ID_PATTERN.test(t.id)) continue
+    try {
+      await fs.access(resolveTemplatePath(t.id))
+      // 已存在则跳过
+      continue
+    } catch {
+      // 不存在，写入
+    }
+    if (await saveTemplate(t)) addedTemplates++
+  }
+  return { stamps: addedStamps, templates: addedTemplates }
+}
+
+/** 【FEAT-10】热文件夹配置持久化路径 */
+function getWatchConfigPath(): string {
+  return path.join(app.getPath('userData'), 'watch-config.json')
+}
+
+/** 【FEAT-10】保存热文件夹配置 */
+export async function saveWatchConfig(config: WatchConfig): Promise<boolean> {
+  try {
+    await fs.writeFile(getWatchConfigPath(), JSON.stringify(config, null, 2), 'utf-8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 【FEAT-10】读取热文件夹配置；不存在返回 null */
+export async function loadWatchConfig(): Promise<WatchConfig | null> {
+  try {
+    const content = await fs.readFile(getWatchConfigPath(), 'utf-8')
+    return JSON.parse(content) as WatchConfig
+  } catch {
+    return null
+  }
+}
+
+/** 【FEAT-10】清除热文件夹配置 */
+export async function clearWatchConfig(): Promise<void> {
+  try {
+    await fs.unlink(getWatchConfigPath())
+  } catch {
+    // 文件不存在时忽略
   }
 }

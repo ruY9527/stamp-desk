@@ -24,10 +24,13 @@ function isEditingTarget(target: EventTarget | null): boolean {
 export function useKeyboardShortcuts() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // 文本输入态不拦截任何快捷键（含 Ctrl+Z/Y），避免撤销画布而非输入内容
+      if (isEditingTarget(e.target)) return
+
       const state = useStampStore.getState()
       const mod = e.ctrlKey || e.metaKey
 
-      // 撤销 / 重做（即使焦点在输入框也允许，符合通用编辑器习惯）
+      // 撤销 / 重做
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) state.redo()
@@ -39,9 +42,6 @@ export function useKeyboardShortcuts() {
         state.redo()
         return
       }
-
-      // 其余快捷键在文本输入态不拦截
-      if (isEditingTarget(e.target)) return
 
       if (mod && e.key.toLowerCase() === 'c' && state.selectedPlacedStampId) {
         e.preventDefault()

@@ -136,7 +136,7 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
       <div
-        className="w-[520px] max-h-[88vh] overflow-auto bg-white rounded-xl shadow-2xl"
+        className="w-[520px] max-h-[88vh] overflow-auto bg-white dark:bg-card rounded-xl shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 标题栏 */}

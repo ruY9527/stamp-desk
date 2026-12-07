@@ -11,13 +11,15 @@
 import type * as pdfjsLib from 'pdfjs-dist'
 import type { KeywordAnchorRule, KeywordMatchMode } from '../../../core/pageRules'
 
-/** 一条文本行（同行 items 拼接结果） */
+/** 一条文本行（同行 items 拼接结果，记录每段起止偏移与真实 PDF X 坐标） */
 export interface TextLine {
   pageIndex: number
   /** 0 基页索引 */
   text: string
   /** 行基线 Y（PDF 坐标，越大越靠上） */
   y: number
+  /** 各片段在 text 中的字符范围与实际 X 坐标 */
+  segments: Array<{ start: number; end: number; x: number; width: number }>
 }
 
 /** 关键字命中结果 */
@@ -46,30 +48,40 @@ export async function extractPageLines(
   interface MinimalTextItem {
     str: string
     transform: number[]
+    width?: number
   }
   const items = (content.items as unknown[]).filter((it): it is MinimalTextItem =>
     !!it && typeof it === 'object' &&
     'str' in it && 'transform' in it &&
     Array.isArray((it as { transform?: unknown }).transform)
   )
-  const rows: Array<{ y: number; entries: Array<{ x: number; str: string }> }> = []
+  const rows: Array<{ y: number; entries: Array<{ x: number; width: number; str: string }> }> = []
   for (const item of items) {
     const x = item.transform[4]
     const y = item.transform[5]
+    const width = typeof item.width === 'number' ? item.width : 0
     let row = rows.find((r) => Math.abs(r.y - y) <= tolerance)
     if (!row) {
       row = { y, entries: [] }
       rows.push(row)
     }
-    row.entries.push({ x, str: item.str })
+    row.entries.push({ x, width, str: item.str })
   }
   rows.sort((a, b) => b.y - a.y)
   return rows.map((row) => {
     row.entries.sort((a, b) => a.x - b.x)
+    let text = ''
+    const segments: TextLine['segments'] = []
+    for (const e of row.entries) {
+      const start = text.length
+      text += e.str
+      segments.push({ start, end: text.length, x: e.x, width: e.width })
+    }
     return {
       pageIndex,
-      text: row.entries.map((e) => e.str).join(''),
+      text,
       y: row.y,
+      segments,
     }
   })
 }
@@ -94,12 +106,23 @@ export async function searchKeywordAnchors(
       for (const line of lines) {
         const matchIndex = findMatchIndex(line.text, rule.keyword, rule.isRegex)
         if (matchIndex < 0) continue
+        const matchCenterChar = matchIndex + rule.keyword.length / 2
+        const seg =
+          line.segments.find((s) => matchCenterChar >= s.start && matchCenterChar <= s.end) ||
+          line.segments[0]
+        const segX = seg
+          ? seg.x +
+            (seg.end > seg.start
+              ? ((matchCenterChar - seg.start) / (seg.end - seg.start)) * seg.width
+              : 0)
+          : viewport.width * 0.5
+        const [vx, vy] = viewport.convertToViewportPoint(segX, line.y)
         collected.get(rule.id)!.push({
           pageIndex: i,
           keyword: rule.keyword,
           ruleId: rule.id,
-          relativeY: viewport.height > 0 ? 1 - line.y / viewport.height : 0,
-          relativeX: line.text.length > 0 ? (matchIndex + rule.keyword.length / 2) / line.text.length : 0.5,
+          relativeY: viewport.height > 0 ? Math.max(0, Math.min(1, vy / viewport.height)) : 0,
+          relativeX: viewport.width > 0 ? Math.max(0, Math.min(1, vx / viewport.width)) : 0.5,
         })
       }
     }

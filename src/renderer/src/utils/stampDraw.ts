@@ -41,7 +41,9 @@ const CENTER = CANVAS_SIZE / 2
 
 /**
  * 绘制沿圆弧排列的文字。
- * 中文逐字放置，按弧长计算每字角度，字底朝圆心（公章标准排布）。
+ * 中文逐字放置，按弧长计算每字角度：
+ * - 上半圆（默认 bottomArc=false）：字底朝圆心，直立朝外
+ * - 下半圆（bottomArc=true）：字顶朝圆心，正向可读不倒立
  */
 function drawArcText(
   ctx: CanvasRenderingContext2D,
@@ -51,7 +53,8 @@ function drawArcText(
   radius: number,
   startAngle: number,
   endAngle: number,
-  fontSize: number
+  fontSize: number,
+  bottomArc = false
 ) {
   const chars = Array.from(text)
   if (chars.length === 0) return
@@ -64,8 +67,7 @@ function drawArcText(
     const angle = startAngle + angleStep * i
     ctx.save()
     ctx.translate(centerX + Math.cos(angle) * radius, centerY + Math.sin(angle) * radius)
-    // 使文字直立朝外
-    ctx.rotate(angle + Math.PI / 2)
+    ctx.rotate(bottomArc ? angle - Math.PI / 2 : angle + Math.PI / 2)
     ctx.fillText(ch, 0, 0)
     ctx.restore()
   })
@@ -125,9 +127,9 @@ export function generateStampDataUrl(options: StampDrawOptions): string {
       ctx.textAlign = 'center'
       ctx.fillText(options.subtitle, CENTER, CENTER + 110)
     }
-    // 底部防伪编码沿下弧
+    // 底部防伪编码沿下弧（bottomArc=true 保证正向可读不倒立）
     if (options.code) {
-      drawArcText(ctx, options.code, CENTER, CENTER, ry - 55, Math.PI * 0.78, Math.PI * 0.22, 26)
+      drawArcText(ctx, options.code, CENTER, CENTER, ry - 55, Math.PI * 0.78, Math.PI * 0.22, 26, true)
     }
   } else {
     // 方形法人章：圆角方框 + 竖排姓名

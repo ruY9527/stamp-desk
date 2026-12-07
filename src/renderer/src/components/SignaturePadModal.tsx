@@ -104,19 +104,14 @@ export function SignaturePadModal({ onClose }: { onClose: () => void }) {
       toast.warning('请先书写签名')
       return
     }
-    // 缩放 2 倍导出高清图，再裁掉空白边距
+    // 缩放 2 倍矢量重绘高清图，再裁掉空白边距
     const scale = 2
     const hi = document.createElement('canvas')
     hi.width = canvas.width * scale
     hi.height = canvas.height * scale
     const hiCtx = hi.getContext('2d')!
     hiCtx.scale(scale, scale)
-    const tmp = document.createElement('canvas')
-    tmp.width = canvas.width
-    tmp.height = canvas.height
-    const tmpCtx = tmp.getContext('2d')!
-    for (const stroke of strokesRef.current) drawStroke(tmpCtx, stroke)
-    hiCtx.drawImage(tmp, 0, 0)
+    for (const stroke of strokesRef.current) drawStroke(hiCtx, stroke)
 
     // findContentBounds 接收 ImageData：从高清画布取像素数据
     const hiImageData = hiCtx.getImageData(0, 0, hi.width, hi.height)
@@ -164,7 +159,7 @@ export function SignaturePadModal({ onClose }: { onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
       <div
-        className="bg-white rounded-lg shadow-xl w-[640px] max-h-[90vh] overflow-auto"
+        className="bg-white dark:bg-card rounded-lg shadow-xl w-[640px] max-h-[90vh] overflow-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="h-11 px-4 flex items-center justify-between border-b">

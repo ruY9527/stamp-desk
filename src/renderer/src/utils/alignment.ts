@@ -49,18 +49,20 @@ export function resolveSnap(
 
   let bestDx = 0
   let bestDist = THRESHOLD + 1
+  let bestTargetX = 0
   for (const cx of currentXs) {
     for (const tx of targetXs) {
       const dist = Math.abs(cx - tx)
       if (dist < bestDist) {
         bestDist = dist
         bestDx = tx - cx
+        bestTargetX = tx
       }
     }
   }
   if (bestDist <= THRESHOLD) {
     x += bestDx
-    lines.push({ axis: 'v', position: targetXs.find((tx) => Math.abs(tx - (current.x + bestDx + current.width / 2)) < 1) ?? current.x + bestDx })
+    lines.push({ axis: 'v', position: bestTargetX })
   }
 
   // Y 轴同理
@@ -70,18 +72,20 @@ export function resolveSnap(
 
   let bestDy = 0
   let bestDistY = THRESHOLD + 1
+  let bestTargetY = 0
   for (const cy of currentYs) {
     for (const ty of targetYs) {
       const dist = Math.abs(cy - ty)
       if (dist < bestDistY) {
         bestDistY = dist
         bestDy = ty - cy
+        bestTargetY = ty
       }
     }
   }
   if (bestDistY <= THRESHOLD) {
     y += bestDy
-    lines.push({ axis: 'h', position: current.y + bestDy + current.height / 2 })
+    lines.push({ axis: 'h', position: bestTargetY })
   }
 
   return { x, y, lines }

@@ -23,6 +23,7 @@ export function PropertyBar() {
   const pageStamps = useStampStore((s) => s.pageStamps)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
   const updateSelectedStamp = useStampStore((s) => s.updateSelectedStamp)
+  const pushHistory = useStampStore((s) => s.pushHistory)
   const centerSelectedStamp = useStampStore((s) => s.centerSelectedStamp)
   const duplicateSelectedToPages = useStampStore((s) => s.duplicateSelectedToPages)
   const copySelectedStamp = useStampStore((s) => s.copySelectedStamp)
@@ -64,7 +65,7 @@ export function PropertyBar() {
   const applyPreset = (widthMm: number, heightMm: number) => setSizeMm(widthMm, heightMm)
 
   return (
-    <div className="flex flex-wrap items-center gap-3 px-3 py-2 bg-white border-b border-gray-200 text-xs">
+    <div className="flex flex-wrap items-center gap-3 px-3 py-2 bg-white dark:bg-card border-b border-gray-200 dark:border-border text-xs">
       {/* 撤销/重做：未选中印章时同样可用 */}
       <div className="flex items-center gap-1 border-r border-gray-200 pr-3">
         <button
@@ -152,8 +153,8 @@ export function PropertyBar() {
             mm
           </label>
 
-          {/* 透明度 */}
-          <label className="flex items-center gap-1 text-gray-600">
+          {/* 透明度（拖动开始压入一次历史，拖动中不刷爆撤销栈） */}
+          <label className="flex items-center gap-1 text-gray-600 dark:text-muted-foreground">
             透明度
             <input
               type="range"
@@ -161,7 +162,9 @@ export function PropertyBar() {
               max={1}
               step={0.05}
               value={pos.opacity ?? 1}
-              onChange={(e) => updateSelectedStamp({ opacity: Number(e.target.value) })}
+              onMouseDown={pushHistory}
+              onTouchStart={pushHistory}
+              onChange={(e) => updateSelectedStamp({ opacity: Number(e.target.value) }, false)}
               className="w-20"
             />
             <span>{Math.round((pos.opacity ?? 1) * 100)}%</span>

@@ -30,7 +30,13 @@ const SUGGESTED_MM: Record<StampShape, { width: number; height: number }> = {
 export function StampGeneratorModal({ onClose }: StampGeneratorModalProps) {
   const addStampConfig = useStampStore((s) => s.addStampConfig)
   const [options, setOptions] = useState<StampDrawOptions>({ ...DEFAULT_STAMP_DRAW_OPTIONS })
-  const [previewUrl, setPreviewUrl] = useState('')
+  const [previewUrl, setPreviewUrl] = useState(() => {
+    try {
+      return generateStampDataUrl(DEFAULT_STAMP_DRAW_OPTIONS)
+    } catch {
+      return ''
+    }
+  })
 
   const patch = (p: Partial<StampDrawOptions>) => {
     const next = { ...options, ...p }
@@ -39,15 +45,6 @@ export function StampGeneratorModal({ onClose }: StampGeneratorModalProps) {
       setPreviewUrl(generateStampDataUrl(next))
     } catch {
       // 画布尚未就绪时忽略
-    }
-  }
-
-  // 首次预览
-  if (!previewUrl) {
-    try {
-      setPreviewUrl(generateStampDataUrl(options))
-    } catch {
-      /* 忽略 */
     }
   }
 
@@ -73,7 +70,7 @@ export function StampGeneratorModal({ onClose }: StampGeneratorModalProps) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
-      <div className="bg-white rounded-xl shadow-2xl w-[820px] max-w-[95vw] max-h-[92vh] overflow-auto" onClick={(e) => e.stopPropagation()}>
+      <div className="bg-white dark:bg-card rounded-xl shadow-2xl w-[820px] max-w-[95vw] max-h-[92vh] overflow-auto" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between px-5 py-3 border-b border-gray-200">
           <h2 className="text-base font-semibold">电子印章生成器</h2>
           <button onClick={onClose} className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"><X size={18} /></button>

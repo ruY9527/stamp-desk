@@ -53,6 +53,10 @@ function ThumbnailItem({
 
   // 可见后渲染缩略图（低分辨率，scale=0.18），renderTask 取消避免竞态
   useEffect(() => {
+    renderedRef.current = false
+  }, [pdfDoc, pageNumber])
+
+  useEffect(() => {
     if (!visible || renderedRef.current) return
     let cancelled = false
     let task: pdfjsLib.RenderTask | null = null
@@ -119,7 +123,7 @@ export function PageThumbnails() {
     if (!pdfBuffer) return
     let cancelled = false
     setPdfDoc(null)
-    const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer })
+    const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer.slice(0) })
     loadingTask.promise
       .then((doc) => {
         if (!cancelled) setPdfDoc(doc)
@@ -136,10 +140,10 @@ export function PageThumbnails() {
 
   if (collapsed) {
     return (
-      <div className="w-8 border-r border-gray-200 bg-gray-50 flex flex-col items-center py-2 shrink-0">
+      <div className="w-8 border-r border-gray-200 dark:border-border bg-gray-50 dark:bg-card flex flex-col items-center py-2 shrink-0">
         <button
           onClick={() => setCollapsed(false)}
-          className="p-1 text-gray-500 hover:text-gray-800"
+          className="p-1 text-gray-500 hover:text-gray-800 dark:text-muted-foreground dark:hover:text-foreground"
           title="展开缩略图"
         >
           <ChevronRight size={16} />
@@ -149,12 +153,12 @@ export function PageThumbnails() {
   }
 
   return (
-    <div className="w-[140px] border-r border-gray-200 bg-gray-50 flex flex-col shrink-0">
-      <div className="h-8 px-2 flex items-center justify-between border-b border-gray-200">
-        <span className="text-xs text-gray-500">页面 ({pdfFile.pageCount})</span>
+    <div className="w-[140px] border-r border-gray-200 dark:border-border bg-gray-50 dark:bg-card flex flex-col shrink-0">
+      <div className="h-8 px-2 flex items-center justify-between border-b border-gray-200 dark:border-border">
+        <span className="text-xs text-gray-500 dark:text-muted-foreground">页面 ({pdfFile.pageCount})</span>
         <button
           onClick={() => setCollapsed(true)}
-          className="p-1 text-gray-500 hover:text-gray-800"
+          className="p-1 text-gray-500 hover:text-gray-800 dark:text-muted-foreground dark:hover:text-foreground"
           title="折叠缩略图"
         >
           <ChevronLeft size={14} />
@@ -164,7 +168,7 @@ export function PageThumbnails() {
         {pdfDoc &&
           Array.from({ length: pdfFile.pageCount }, (_, i) => (
             <ThumbnailItem
-              key={i}
+              key={`${pdfFile.filePath}-${i}`}
               pdfDoc={pdfDoc}
               pageNumber={i + 1}
               active={i === currentPage}

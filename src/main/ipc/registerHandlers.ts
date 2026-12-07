@@ -153,6 +153,7 @@ export function registerIpcHandlers(): void {
         pdfPath: task.pdfPath,
         stamps: task.stamps as pdfService.StampDrawItem[],
         crossPageStamps: task.crossPageStamps as pdfService.CrossPageDrawItem[] | undefined,
+        watermark: task.watermark,
         outputPath: ensureNonSourceOutputPath(task.outputPath, task.pdfPath),
         outputOptions,
         index,
@@ -165,7 +166,9 @@ export function registerIpcHandlers(): void {
         extra?: { outputPath?: string; error?: string }
       ) => {
         const progressPayload: BatchProgress = { taskId, progress, status, ...extra }
-        event.sender.send(IpcChannels.BATCH_PROGRESS, progressPayload)
+        if (!event.sender.isDestroyed()) {
+          event.sender.send(IpcChannels.BATCH_PROGRESS, progressPayload)
+        }
       }
 
       const results = await pdfService.batchProcess(tasks, report, { concurrency })

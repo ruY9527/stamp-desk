@@ -20,6 +20,7 @@ import type {
   WatermarkConfig,
 } from '@shared/index'
 import { generateId } from '../utils/file'
+import { renderWatermarkTile } from '../utils/watermarkDraw'
 
 /** 历史栈上限（FEAT-04） */
 const HISTORY_LIMIT = 50
@@ -95,8 +96,10 @@ interface StampState {
   addCrossPageStamp: (config: CrossPageStampConfig) => void
   removeCrossPageStamp: (id: string) => void
   updateCrossPageStamp: (id: string, updates: Partial<CrossPageStampConfig>) => void
-  /** 【FEAT-04】修改选中印章属性（透明度/旋转/位置补丁） */
-  updateSelectedStamp: (patch: Partial<PageStamp['position']>) => void
+  /** 【FEAT-04】修改选中印章属性（透明度/旋转/位置补丁），recordHistory=false 用于滑块拖动中避免刷爆历史 */
+  updateSelectedStamp: (patch: Partial<PageStamp['position']>, recordHistory?: boolean) => void
+  /** 【FEAT-04】显式压入一条撤销快照（供滑块/旋转手柄开始拖动前调用一次） */
+  pushHistory: () => void
   /** 【FEAT-04】方向键微调（传入归一化 delta） */
   nudgeSelectedStamp: (dxNorm: number, dyNorm: number) => void
   /** 【FEAT-04】复制 / 粘贴选中印章 */
@@ -277,8 +280,11 @@ export const useStampStore = create<StampState>((set, get) => ({
       crossPageStamps: state.crossPageStamps.map((c) => (c.id === id ? { ...c, ...updates } : c)),
     })),
 
+  /** 显式压入一条历史快照 */
+  pushHistory: () => set((state) => withHistory(state)),
+
   /** 修改选中印章属性：先定位其所在页，再更新 */
-  updateSelectedStamp: (patch) => {
+  updateSelectedStamp: (patch, recordHistory = true) => {
     const { selectedPlacedStampId, pageStamps } = get()
     if (!selectedPlacedStampId) return
     for (const [pageKey, list] of Object.entries(pageStamps)) {
@@ -286,26 +292,31 @@ export const useStampStore = create<StampState>((set, get) => ({
       if (!hit) continue
       const pageIndex = Number(pageKey)
       set((state) => ({
-        ...withHistory(state),
+        ...(recordHistory ? withHistory(state) : {}),
         pageStamps: {
           ...state.pageStamps,
-          [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) =>
-            s.id === selectedPlacedStampId
-              ? {
-                  ...s,
-                  position: {
-                    ...s.position,
-                    ...patch,
-                    x: patch.x != null ? Math.max(0, Math.min(1, patch.x)) : s.position.x,
-                    y: patch.y != null ? Math.max(0, Math.min(1, patch.y)) : s.position.y,
-                    opacity:
-                      patch.opacity != null
-                        ? Math.max(0.1, Math.min(1, patch.opacity))
-                        : s.position.opacity,
-                  },
-                }
-              : s
-          ),
+          [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) => {
+            if (s.id !== selectedPlacedStampId) return s
+            const width = patch.width != null ? Math.max(0.01, Math.min(1, patch.width)) : s.position.width
+            const height = patch.height != null ? Math.max(0.01, Math.min(1, patch.height)) : s.position.height
+            const maxX = Math.max(0, 1 - width)
+            const maxY = Math.max(0, 1 - height)
+            return {
+              ...s,
+              position: {
+                ...s.position,
+                ...patch,
+                width,
+                height,
+                x: patch.x != null ? Math.max(0, Math.min(maxX, patch.x)) : Math.min(maxX, s.position.x),
+                y: patch.y != null ? Math.max(0, Math.min(maxY, patch.y)) : Math.min(maxY, s.position.y),
+                opacity:
+                  patch.opacity != null
+                    ? Math.max(0.1, Math.min(1, patch.opacity))
+                    : s.position.opacity,
+              },
+            }
+          }),
         },
       }))
       return
@@ -330,8 +341,8 @@ export const useStampStore = create<StampState>((set, get) => ({
                   ...s,
                   position: {
                     ...s.position,
-                    x: Math.max(0, Math.min(1, s.position.x + dxNorm)),
-                    y: Math.max(0, Math.min(1, s.position.y + dyNorm)),
+                    x: Math.max(0, Math.min(Math.max(0, 1 - s.position.width), s.position.x + dxNorm)),
+                    y: Math.max(0, Math.min(Math.max(0, 1 - s.position.height), s.position.y + dyNorm)),
                   },
                 }
               : s
@@ -357,6 +368,8 @@ export const useStampStore = create<StampState>((set, get) => ({
   pasteStamp: () => {
     const { clipboard, currentPage } = get()
     if (!clipboard) return
+    const maxX = Math.max(0, 1 - clipboard.position.width)
+    const maxY = Math.max(0, 1 - clipboard.position.height)
     set((state) => ({
       ...withHistory(state),
       pageStamps: {
@@ -368,8 +381,8 @@ export const useStampStore = create<StampState>((set, get) => ({
             id: generateId(),
             position: {
               ...clipboard.position,
-              x: Math.min(1, clipboard.position.x + 0.02),
-              y: Math.min(1, clipboard.position.y + 0.02),
+              x: Math.min(maxX, clipboard.position.x + 0.02),
+              y: Math.min(maxY, clipboard.position.y + 0.02),
               pageIndex: currentPage,
             },
           },
@@ -391,14 +404,21 @@ export const useStampStore = create<StampState>((set, get) => ({
     const { selectedPlacedStampId, pageStamps, pdfFile } = get()
     if (!selectedPlacedStampId || !pdfFile) return
     let source: PageStamp | undefined
-    for (const list of Object.values(pageStamps)) {
-      source = list.find((s) => s.id === selectedPlacedStampId)
-      if (source) break
+    let sourcePageIndex = -1
+    for (const [pageKey, list] of Object.entries(pageStamps)) {
+      const hit = list.find((s) => s.id === selectedPlacedStampId)
+      if (hit) {
+        source = hit
+        sourcePageIndex = Number(pageKey)
+        break
+      }
     }
     if (!source) return
     set((state) => {
       const next = { ...state.pageStamps }
       for (let i = 0; i < pdfFile.pageCount; i++) {
+        // 跳过源印章所在页，避免在当前页重复叠加
+        if (i === sourcePageIndex) continue
         // 0 基索引：奇数页(第1,3,5页) => i 偶数；偶数页 => i 奇数
         if (mode === 'odd' && i % 2 !== 0) continue
         if (mode === 'even' && i % 2 === 0) continue
@@ -470,7 +490,10 @@ export const useStampStore = create<StampState>((set, get) => ({
     for (const stamp of template.stamps) {
       const page = stamp.position.pageIndex
       if (!stampsByPage[page]) stampsByPage[page] = []
-      stampsByPage[page].push(stamp)
+      stampsByPage[page].push({
+        ...JSON.parse(JSON.stringify(stamp)),
+        id: stamp.id || generateId(),
+      })
     }
     set((state) => ({
       ...withHistory(state),
@@ -486,17 +509,24 @@ export const useStampStore = create<StampState>((set, get) => ({
     }))
   },
 
-  // BUG-01：保存模板时把骑缝章配置一并持久化
+  // BUG-01：保存模板时把骑缝章配置与水印 PNG 一并持久化（主进程热文件夹可直接复用水印）
   saveAsTemplate: (name) => {
     const { pageStamps, crossPageStamps, watermark } = get()
     const allStamps: PageStamp[] = Object.values(pageStamps).flat()
+    const savedWatermark: WatermarkConfig =
+      watermark.enabled && watermark.text.trim()
+        ? {
+            ...watermark,
+            tileImageBase64: watermark.tileImageBase64 || renderWatermarkTile(watermark),
+          }
+        : watermark
     const template: StampTemplate = {
       id: `tpl_${generateId()}`,
       name,
       stamps: allStamps,
       crossPageStamps,
       // 【FEAT-13】水印配置随模板持久化
-      watermark,
+      watermark: savedWatermark,
       createdAt: Date.now(),
     }
     return template

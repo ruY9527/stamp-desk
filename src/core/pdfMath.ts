@@ -187,9 +187,9 @@ const ILLEGAL_FILENAME_CHARS = /[\\/:*?"<>|]/g
  */
 export function renderNamePattern(pattern: string, ctx: NamePatternContext): string {
   const rendered = pattern
-    .replace(/\{name\}/g, ctx.name)
-    .replace(/\{date\}/g, ctx.date)
-    .replace(/\{time\}/g, ctx.time)
-    .replace(/\{index\}/g, String(ctx.index))
+    .replace(/\{name\}/g, () => ctx.name)
+    .replace(/\{date\}/g, () => ctx.date)
+    .replace(/\{time\}/g, () => ctx.time)
+    .replace(/\{index\}/g, () => String(ctx.index))
   return rendered.replace(ILLEGAL_FILENAME_CHARS, '_').trim()
 }

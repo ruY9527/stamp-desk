@@ -23,6 +23,8 @@ import {
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { buildStampedFilePath } from '../utils/file'
+import { renderWatermarkTile } from '../utils/watermarkDraw'
+import { resolvePageRule } from '../../../core/pageRules'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 import { ExportOptionsModal } from './ExportOptionsModal'
@@ -31,9 +33,11 @@ import { useTheme } from '../hooks/useTheme'
 import type { ThemeMode } from '../hooks/useTheme'
 import type {
   StampPosition,
+  PageStamp,
   CrossPageStampConfig,
   CrossPageStampInput,
   StampItem,
+  WatermarkConfig,
 } from '@shared/index'
 
 /** 从 store 状态解析出跨进程印章参数（普通章 + 骑缝章），供导出与批量共用 */
@@ -76,16 +80,30 @@ export function resolveStampsForExport(): {
   return { stamps, crossPageStamps: crossPageInputs }
 }
 
-/** 把模板中的印章/骑缝章解析为跨进程参数（批量任务使用） */
-export function resolveTemplateForExport(template: {
-  stamps: Array<{ stampConfigId: string; position: StampPosition }>
-  crossPageStamps?: CrossPageStampConfig[]
-}): { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[] } {
+/** 把模板中的印章/骑缝章/水印解析为跨进程参数（批量任务使用，支持 pageRule 展开） */
+export function resolveTemplateForExport(
+  template: {
+    stamps: Array<Pick<PageStamp, 'stampConfigId' | 'position' | 'pageRule'>>
+    crossPageStamps?: CrossPageStampConfig[]
+    watermark?: WatermarkConfig
+  },
+  pageCount?: number
+): { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[]; watermark?: WatermarkConfig } {
   const stampConfigs = useStampStore.getState().stampConfigs
   const stamps: StampItem[] = []
   for (const stamp of template.stamps) {
     const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
-    if (config) stamps.push({ imageBase64: config.imageBase64, position: stamp.position })
+    if (!config) continue
+    if (stamp.pageRule && pageCount && pageCount > 0) {
+      for (const pageIndex of resolvePageRule(stamp.pageRule, pageCount)) {
+        stamps.push({
+          imageBase64: config.imageBase64,
+          position: { ...stamp.position, pageIndex },
+        })
+      }
+    } else {
+      stamps.push({ imageBase64: config.imageBase64, position: stamp.position })
+    }
   }
   const crossPageStamps: CrossPageStampInput[] = []
   for (const cps of template.crossPageStamps || []) {
@@ -104,7 +122,14 @@ export function resolveTemplateForExport(template: {
       })
     }
   }
-  return { stamps, crossPageStamps }
+  const watermark =
+    template.watermark?.enabled && template.watermark.text.trim()
+      ? {
+          ...template.watermark,
+          tileImageBase64: template.watermark.tileImageBase64 || renderWatermarkTile(template.watermark),
+        }
+      : undefined
+  return { stamps, crossPageStamps, watermark }
 }
 
 export function Toolbar() {
@@ -155,10 +180,11 @@ export function Toolbar() {
     setZoom(Math.min(zw, zh))
   }
 
-  /** 【FEAT-11】页码回车跳转（输入 1-based，转 0-based） */
+  /** 【FEAT-11】页码回车跳转（输入 1-based，转 0-based）；空输入失焦不跳转 */
   const commitPageJump = () => {
+    if (!pdfFile || !pageInput.trim()) return
     const n = Number(pageInput)
-    if (!pdfFile || !Number.isFinite(n)) return
+    if (!Number.isFinite(n)) return
     const target = Math.max(1, Math.min(pdfFile.pageCount, Math.round(n))) - 1
     setCurrentPage(target)
     setPageInput('')
@@ -236,7 +262,7 @@ export function Toolbar() {
   }
 
   return (
-    <div className="h-12 bg-white border-b border-gray-200 flex items-center px-4 gap-3 shrink-0">
+    <div className="h-12 bg-white dark:bg-card border-b border-gray-200 dark:border-border flex items-center px-4 gap-3 shrink-0">
       {/* 左侧: 文件操作 */}
       <div className="flex items-center gap-2">
         <button

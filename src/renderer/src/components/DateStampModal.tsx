@@ -76,9 +76,15 @@ export function DateStampModal({
 }) {
   const addStampConfig = useStampStore((s) => s.addStampConfig)
   const currentPage = useStampStore((s) => s.currentPage)
+  const pdfFile = useStampStore((s) => s.pdfFile)
 
-  const today = useMemo(() => new Date(), [])
-  const [dateStr, setDateStr] = useState(() => today.toISOString().slice(0, 10))
+  const [dateStr, setDateStr] = useState(() => {
+    const now = new Date()
+    const y = now.getFullYear()
+    const m = String(now.getMonth() + 1).padStart(2, '0')
+    const d = String(now.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
+  })
   const [format, setFormat] = useState<DateFormat>(FORMATS[0])
   const [border, setBorder] = useState<BorderStyle>('rect')
   const [color, setColor] = useState('#c8102e')
@@ -117,14 +123,19 @@ export function DateStampModal({
   /** 直接放置到当前页 */
   const handlePlace = () => {
     if (!result) return
+    if (!pdfFile) {
+      toast.warning('请先打开 PDF 文件后再放置到当前页')
+      return
+    }
     onPlace(result.base64, result.width, result.height)
     toast.success(`日期章已放置到第 ${currentPage + 1} 页`)
+    onClose()
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
       <div
-        className="bg-white rounded-lg shadow-xl w-[560px] max-h-[90vh] overflow-auto"
+        className="bg-white dark:bg-card rounded-lg shadow-xl w-[560px] max-h-[90vh] overflow-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="h-11 px-4 flex items-center justify-between border-b">

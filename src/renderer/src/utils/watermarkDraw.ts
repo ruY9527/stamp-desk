@@ -48,18 +48,50 @@ export function renderWatermarkTile(config: WatermarkConfig): string {
 }
 
 /**
- * 生成 CSS 背景样式用于预览层平铺（与导出网格保持一致）
- * 返回 backgroundImage data URL 与 backgroundSize。
+ * 生成 CSS 背景样式用于预览层平铺（与导出网格保持一致且随 zoom 缩放）
+ * 把旋转文字居中绘制到 cellW × cellH 透明单元内，避免 CSS backgroundSize 拉伸变形。
  */
-export function watermarkPreviewStyle(config: WatermarkConfig): {
+export function watermarkPreviewStyle(
+  config: WatermarkConfig,
+  zoom = 1
+): {
   backgroundImage: string
   backgroundSize: string
 } | null {
   if (!config.enabled || !config.text) return null
-  const tile = renderWatermarkTile(config)
-  if (!tile) return null
+  const { text, fontSize, color, angle, gapX, gapY } = config
+
+  const measureCanvas = document.createElement('canvas')
+  const measureCtx = measureCanvas.getContext('2d')!
+  const font = `600 ${fontSize}px "Microsoft YaHei", "PingFang SC", sans-serif`
+  measureCtx.font = font
+  const textWidth = Math.ceil(measureCtx.measureText(text).width)
+
+  const pad = Math.ceil(fontSize * 0.4)
+  const rad = (angle * Math.PI) / 180
+  const boxW = textWidth + pad * 2
+  const boxH = fontSize + pad * 2
+  const tileW = Math.ceil(Math.abs(boxW * Math.cos(rad)) + Math.abs(boxH * Math.sin(rad)))
+  const tileH = Math.ceil(Math.abs(boxW * Math.sin(rad)) + Math.abs(boxH * Math.cos(rad)))
+
+  const cellW = Math.max(tileW, gapX || 200)
+  const cellH = Math.max(tileH, gapY || 160)
+
+  const canvas = document.createElement('canvas')
+  canvas.width = cellW
+  canvas.height = cellH
+  const ctx = canvas.getContext('2d')!
+  ctx.translate(cellW / 2, cellH / 2)
+  ctx.rotate(rad)
+  ctx.font = font
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = color
+  ctx.fillText(text, 0, 0)
+
+  const dataUrl = canvas.toDataURL('image/png')
   return {
-    backgroundImage: `url(data:image/png;base64,${tile})`,
-    backgroundSize: `${config.gapX}px ${config.gapY}px`,
+    backgroundImage: `url(${dataUrl})`,
+    backgroundSize: `${Math.round(cellW * zoom)}px ${Math.round(cellH * zoom)}px`,
   }
 }

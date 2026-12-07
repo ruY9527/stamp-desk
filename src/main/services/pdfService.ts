@@ -66,8 +66,8 @@ interface LoadedImage {
 /** 单个 PDF 文档处理上下文：持有 doc 与图片缓存【BUG-09】 */
 interface PdfWorkContext {
   pdfDoc: PDFDocument
-  /** key = imageBase64，value = 已嵌入的 PDFImage；同印章多页复用 */
-  imageCache: Map<string, PDFImage>
+  /** key = imageBase64，value = 已嵌入的 PDFImage 与尺寸信息；同印章多页复用 */
+  imageCache: Map<string, { pdfImage: PDFImage; info: LoadedImage }>
 }
 
 /** PNG 魔数: 89 50 4E 47 */
@@ -218,10 +218,7 @@ function visualRectToDrawParams(
 async function getEmbeddedImage(ctx: PdfWorkContext, imageBase64: string): Promise<{ pdfImage: PDFImage; info: LoadedImage }> {
   const cached = ctx.imageCache.get(imageBase64)
   if (cached) {
-    // 缓存命中：从原始字节推断尺寸信息
-    const bytes = Buffer.from(imageBase64, 'base64')
-    const info = probeImage(bytes)
-    return { pdfImage: cached, info }
+    return cached
   }
 
   const bytes = Buffer.from(imageBase64, 'base64')
@@ -249,8 +246,9 @@ async function getEmbeddedImage(ctx: PdfWorkContext, imageBase64: string): Promi
     info = { png: true, width: size.width, height: size.height }
   }
 
-  ctx.imageCache.set(imageBase64, pdfImage)
-  return { pdfImage, info }
+  const entry = { pdfImage, info }
+  ctx.imageCache.set(imageBase64, entry)
+  return entry
 }
 
 /**
@@ -267,20 +265,34 @@ function probeImage(bytes: Buffer): LoadedImage {
   }
   if (isJpeg(bytes)) {
     let offset = 2
-    while (offset + 9 < bytes.length) {
+    while (offset + 3 < bytes.length) {
       if (bytes[offset] !== 0xff) {
         offset++
         continue
       }
+      // 跳过填充 0xFF
+      while (offset + 1 < bytes.length && bytes[offset + 1] === 0xff) offset++
+      if (offset + 1 >= bytes.length) break
       const marker = bytes[offset + 1]
-      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
-        return {
-          png: false,
-          width: bytes.readUInt16BE(offset + 7),
-          height: bytes.readUInt16BE(offset + 5),
-        }
+      // 无长度字段的独立标记（SOI/EOI/TEM/RST0-RST7）
+      if (marker === 0x01 || marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2
+        continue
       }
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
+        if (offset + 9 <= bytes.length) {
+          return {
+            png: false,
+            width: bytes.readUInt16BE(offset + 7),
+            height: bytes.readUInt16BE(offset + 5),
+          }
+        }
+        break
+      }
+      if (offset + 4 > bytes.length) break
       const segLen = bytes.readUInt16BE(offset + 2)
+      // 防御损坏 JPEG（segLen < 2 会导致死循环）
+      if (segLen < 2) break
       offset += 2 + segLen
     }
   }
@@ -548,6 +560,7 @@ export interface BatchParams {
   pdfPath: string
   stamps: StampDrawItem[]
   crossPageStamps?: CrossPageDrawItem[]
+  watermark?: WatermarkConfig
   outputPath: string
 }
 
@@ -561,7 +574,7 @@ export interface BatchProcessOptions {
   isCancelled?: () => boolean
 }
 
-/** 批量单项结果（含 FEAT-09 耗时与页数，以及跳过标记） */
+/** 批量单项结果（含 FEAT-09 耗时与页数，以及跳过/取消标记） */
 export interface BatchOneResult {
   taskId: string
   success: boolean
@@ -570,6 +583,7 @@ export interface BatchOneResult {
   durationMs?: number
   pageCount?: number
   skipped?: boolean
+  cancelled?: boolean
 }
 
 /** 【FEAT-09】模块级取消标志：由 IPC cancel-batch 置位 */
@@ -584,22 +598,41 @@ export function isBatchCancelled(): boolean {
   return batchCancelled
 }
 
+/** 若目标路径与源路径相同则追加后缀，绝不覆盖源文件 */
+function ensureNonSourcePath(outputPath: string, sourcePath: string): string {
+  if (path.resolve(outputPath) === path.resolve(sourcePath)) {
+    const dir = path.dirname(outputPath)
+    const ext = path.extname(outputPath) || '.pdf'
+    const base = path.basename(outputPath, ext)
+    return path.join(dir, `${base}_盖章_${Date.now()}${ext}`)
+  }
+  return outputPath
+}
+
 /** 处理单个批量任务（供串行与并发池共用） */
 async function runOneBatchTask(
   task: BatchParamsEnhanced,
-  report: (taskId: string, progress: number, status: 'processing' | 'completed' | 'failed', extra?: { outputPath?: string; error?: string }) => void
+  report: (taskId: string, progress: number, status: 'processing' | 'completed' | 'failed', extra?: { outputPath?: string; error?: string }) => void,
+  reservedPaths: Set<string>
 ): Promise<BatchOneResult> {
   const start = Date.now()
   try {
     report(task.taskId, 0, 'processing')
 
     // 【FEAT-08】按输出策略重算输出路径（含文件名模板、目录、冲突策略）
-    let outputPath = task.outputPath
+    // 同时检查磁盘已存在文件 + 当前并发批次已预留路径，避免竞态互相覆盖
+    let outputPath = ensureNonSourcePath(task.outputPath, task.pdfPath)
     if (task.outputOptions) {
-      const desired = buildOutputPath(task.pdfPath, task.outputOptions, task.index ?? 0)
-      const resolved = resolveConflictPath(desired, task.outputOptions.conflictStrategy, (p) => {
+      const desired = ensureNonSourcePath(
+        buildOutputPath(task.pdfPath, task.outputOptions, task.index ?? 0),
+        task.pdfPath
+      )
+      const existsOrReserved = (p: string): boolean => {
+        const resolvedP = path.resolve(p)
+        if (reservedPaths.has(resolvedP)) return true
         try { return fs.existsSync(p) } catch { return false }
-      })
+      }
+      const resolved = resolveConflictPath(desired, task.outputOptions.conflictStrategy, existsOrReserved)
       if (resolved === null) {
         // skip 策略：同名文件已存在，直接标记完成并注明跳过
         report(task.taskId, 100, 'completed', { outputPath: desired })
@@ -611,8 +644,9 @@ async function runOneBatchTask(
           skipped: true,
         }
       }
-      outputPath = resolved
+      outputPath = ensureNonSourcePath(resolved, task.pdfPath)
     }
+    reservedPaths.add(path.resolve(outputPath))
 
     const buffer = await fs.promises.readFile(task.pdfPath)
     const pdfDoc = await loadPdfDocument(buffer)
@@ -623,6 +657,7 @@ async function runOneBatchTask(
 
     await applyStamps(ctx, pages, task.stamps)
     await applyCrossPageStampsCached(ctx, pages, task.crossPageStamps || [])
+    if (task.watermark) await applyWatermark(ctx, pages, task.watermark)
 
     const pdfBytes = await pdfDoc.save()
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
@@ -662,6 +697,7 @@ export async function batchProcess(
   const concurrency = Math.max(1, Math.min(4, options.concurrency ?? 2))
   const isCancelled = () => batchCancelled || (options.isCancelled?.() ?? false)
   const results: BatchOneResult[] = []
+  const reservedPaths = new Set<string>()
   let nextIndex = 0
 
   /** 从共享队列取下一个未处理任务；已取消则返回 cancelled 占位 */
@@ -670,7 +706,7 @@ export async function batchProcess(
     const task = tasks[nextIndex++]
     if (isCancelled()) {
       report(task.taskId, 0, 'cancelled')
-      results.push({ taskId: task.taskId, success: false, error: '已取消' })
+      results.push({ taskId: task.taskId, success: false, cancelled: true, error: '已取消' })
       return null
     }
     return task
@@ -686,12 +722,12 @@ export async function batchProcess(
           while (nextIndex < tasks.length) {
             const rest = tasks[nextIndex++]
             report(rest.taskId, 0, 'cancelled')
-            results.push({ taskId: rest.taskId, success: false, error: '已取消' })
+            results.push({ taskId: rest.taskId, success: false, cancelled: true, error: '已取消' })
           }
         }
         return
       }
-      const result = await runOneBatchTask(task, report)
+      const result = await runOneBatchTask(task, report, reservedPaths)
       results.push(result)
     }
   }

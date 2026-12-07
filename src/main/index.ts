@@ -11,6 +11,7 @@ import { app, BrowserWindow } from 'electron'
 import { createWindow, setupDockIcon } from './window'
 import { registerIpcHandlers } from './ipc/registerHandlers'
 import { logService } from './services/logService'
+import { restoreWatch } from './services/watchService'
 
 /** 应用就绪后创建窗口 */
 app.whenReady().then(() => {
@@ -19,6 +20,8 @@ app.whenReady().then(() => {
   setupDockIcon()
   registerIpcHandlers()
   createWindow()
+  // 【FEAT-10】恢复上次持久化的热文件夹监控（目录失效时内部自动清理）
+  void restoreWatch()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

@@ -13,7 +13,8 @@
 import fs from 'fs'
 import path from 'path'
 import type { WatchConfig, WatchLogEntry, WatchStatus, StampTemplate, StampConfig } from '../../types'
-import { buildOutputPath } from '../../core/batchOutput'
+import { buildOutputPath, resolveConflictPath } from '../../core/batchOutput'
+import { resolvePageRule } from '../../core/pageRules'
 import * as storageService from './storageService'
 import * as pdfService from './pdfService'
 import type { StampDrawItem, CrossPageDrawItem } from './pdfService'
@@ -46,8 +47,10 @@ let currentWatcher: fs.FSWatcher | null = null
 let currentConfig: WatchConfig | null = null
 /** 防抖定时器：filePath -> timer */
 const debounceTimers = new Map<string, NodeJS.Timeout>()
-/** 已处理文件集合（按绝对路径去重） */
+/** 已处理文件集合（按绝对路径去重，仅当不移动原文件时防止重复触发） */
 const processedFiles = new Set<string>()
+/** 本服务生成的输出文件集合（防止 outputDir === watchDir 时死循环） */
+const generatedOutputs = new Set<string>()
 /** 正在处理中的文件（防止同一次写入多次触发） */
 const inProgress = new Set<string>()
 
@@ -81,14 +84,25 @@ async function waitUntilSettled(filePath: string): Promise<boolean> {
  */
 function resolveTemplateDrawItems(
   template: StampTemplate,
-  stampConfigs: StampConfig[]
+  stampConfigs: StampConfig[],
+  pageCount: number
 ): { stamps: StampDrawItem[]; crossPageStamps: CrossPageDrawItem[] } {
   const byId = new Map(stampConfigs.map((c) => [c.id, c]))
   const stamps: StampDrawItem[] = []
   for (const ps of template.stamps || []) {
     const config = byId.get(ps.stampConfigId)
     if (!config) continue
-    stamps.push({ imageBase64: config.imageBase64, position: ps.position })
+    if (ps.pageRule) {
+      const targetPages = resolvePageRule(ps.pageRule, pageCount)
+      for (const pageIndex of targetPages) {
+        stamps.push({
+          imageBase64: config.imageBase64,
+          position: { ...ps.position, pageIndex },
+        })
+      }
+    } else {
+      stamps.push({ imageBase64: config.imageBase64, position: ps.position })
+    }
   }
   const crossPageStamps: CrossPageDrawItem[] = []
   for (const cps of template.crossPageStamps || []) {
@@ -110,9 +124,12 @@ function resolveTemplateDrawItems(
 
 /** 处理单个被监控到的文件 */
 async function processFile(filePath: string, config: WatchConfig): Promise<void> {
+  const resolvedInput = path.resolve(filePath)
   const fileName = path.basename(filePath)
-  if (inProgress.has(filePath) || processedFiles.has(filePath)) return
-  inProgress.add(filePath)
+  if (inProgress.has(resolvedInput) || processedFiles.has(resolvedInput) || generatedOutputs.has(resolvedInput)) {
+    return
+  }
+  inProgress.add(resolvedInput)
 
   try {
     // 等待外部程序写完
@@ -129,32 +146,54 @@ async function processFile(filePath: string, config: WatchConfig): Promise<void>
       return
     }
     const stampConfigs = await storageService.loadStamps()
-    const { stamps, crossPageStamps } = resolveTemplateDrawItems(template, stampConfigs)
+    const { pageCount } = await pdfService.getPdfMeta(filePath)
+    const { stamps, crossPageStamps } = resolveTemplateDrawItems(template, stampConfigs, pageCount)
 
-    // 盖章并输出到输出目录
-    const pdfBytes = await pdfService.stampPdfFile(filePath, stamps, crossPageStamps)
-    const outputPath = buildOutputPath(filePath, {
-      outputDir: config.outputDir,
-      namePattern: '{name}_盖章',
-      conflictStrategy: 'rename',
-    }, 0)
+    // 盖章（含模板水印）并按 rename 冲突策略安全输出
+    const pdfBytes = await pdfService.stampPdfFile(
+      filePath,
+      stamps,
+      crossPageStamps,
+      template.watermark
+    )
+    const desired = buildOutputPath(
+      filePath,
+      {
+        outputDir: config.outputDir,
+        namePattern: '{name}_盖章',
+        conflictStrategy: 'rename',
+      },
+      0
+    )
+    const outputPath =
+      resolveConflictPath(desired, 'rename', (p) => {
+        try { return fs.existsSync(p) } catch { return false }
+      }) || desired
+
+    // 先登记输出路径再写盘，防止 outputDir === watchDir 时触发死循环
+    generatedOutputs.add(path.resolve(outputPath))
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
     await fs.promises.writeFile(outputPath, pdfBytes)
 
-    // 可选：把原文件移入 processed/ 子目录防重复处理
+    // 可选：把原文件移入 processed/ 子目录；移走后不再永久占用 processedFiles，允许后续同名新文件
     if (config.moveToProcessed) {
       const processedDir = path.join(config.watchDir, 'processed')
       await fs.promises.mkdir(processedDir, { recursive: true })
-      await fs.promises.rename(filePath, path.join(processedDir, fileName))
+      const targetProcessed =
+        resolveConflictPath(path.join(processedDir, fileName), 'rename', (p) => {
+          try { return fs.existsSync(p) } catch { return false }
+        }) || path.join(processedDir, fileName)
+      await fs.promises.rename(filePath, targetProcessed)
+    } else {
+      processedFiles.add(resolvedInput)
     }
 
-    processedFiles.add(filePath)
     emitLog(fileName, 'success', `已盖章输出：${outputPath}`)
   } catch (err) {
     const message = err instanceof Error ? err.message : '未知错误'
     emitLog(fileName, 'failed', message)
   } finally {
-    inProgress.delete(filePath)
+    inProgress.delete(resolvedInput)
   }
 }
 
@@ -176,6 +215,7 @@ export async function startWatch(config: WatchConfig): Promise<void> {
 
   currentConfig = config
   processedFiles.clear()
+  generatedOutputs.clear()
 
   // 用 fs.watch 监控目录（非递归，监控目录层面的新增文件事件）
   currentWatcher = fs.watch(config.watchDir, (_eventType, filename) => {

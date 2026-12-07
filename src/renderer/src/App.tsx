@@ -10,7 +10,7 @@ import { Toolbar } from './components/Toolbar'
 import { PdfPreview } from './components/PdfPreview'
 import { StampPanel } from './components/StampPanel'
 import { BatchPanel } from './components/BatchPanel'
-import { ToastContainer } from './components/Toast'
+import { ToastContainer, toast } from './components/Toast'
 import { ConfirmDialogContainer } from './components/ConfirmDialog'
 import { PropertyBar } from './components/PropertyBar'
 import { PageThumbnails } from './components/PageThumbnails'
@@ -66,6 +66,7 @@ export default function App() {
       })
     } catch (err) {
       console.error('读取PDF失败:', err)
+      toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
   }
 

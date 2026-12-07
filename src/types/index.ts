@@ -455,6 +455,8 @@ export interface BatchTaskParams {
   stamps: StampItem[]
   /** 骑缝章列表【BUG-01】 */
   crossPageStamps?: CrossPageStampInput[]
+  /** 【FEAT-13】平铺文字水印（可选） */
+  watermark?: WatermarkConfig
   /** 输出路径 */
   outputPath: string
   /** 【FEAT-08】输出策略（批量级统一，可选） */
@@ -477,6 +479,8 @@ export interface BatchResult {
   pageCount?: number
   /** 【FEAT-08】因冲突策略被跳过 */
   skipped?: boolean
+  /** 【FEAT-09】任务被用户取消 */
+  cancelled?: boolean
 }
 
 /** 批量处理进度 */

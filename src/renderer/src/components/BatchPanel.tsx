@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { buildStampedFilePath, generateId } from '../utils/file'
+import { renderWatermarkTile } from '../utils/watermarkDraw'
 import { buildBatchReportCsv } from '../../../core/batchOutput'
 import type { BatchReportRow } from '../../../core/batchOutput'
 import { toast } from './Toast'
@@ -32,6 +33,7 @@ import type {
   PageStamp,
   CrossPageStampInput,
   StampItem,
+  WatermarkConfig,
 } from '@shared/index'
 
 export function BatchPanel() {
@@ -113,12 +115,22 @@ export function BatchPanel() {
     return result
   }
 
-  /** 从当前工作区取出印章 + 骑缝章（BUG-01） */
-  const getCurrentStamps = (): { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[] } => {
+  /** 从当前工作区取出印章 + 骑缝章 + 水印（BUG-01 / FEAT-13） */
+  const getCurrentStamps = (): {
+    stamps: StampItem[]
+    crossPageStamps: CrossPageStampInput[]
+    watermark?: WatermarkConfig
+  } => {
     const allStamps: PageStamp[] = Object.values(pageStamps).flat()
+    const wm = useStampStore.getState().watermark
+    const watermark =
+      wm.enabled && wm.text.trim()
+        ? { ...wm, tileImageBase64: wm.tileImageBase64 || renderWatermarkTile(wm) }
+        : undefined
     return {
       stamps: resolveStamps(allStamps),
       crossPageStamps: resolveStampsForExport().crossPageStamps,
+      watermark,
     }
   }
 
@@ -161,26 +173,36 @@ export function BatchPanel() {
       const paths = await window.electronAPI.scanPdfFolder(dir)
       const existing = new Set(batchTasks.map((t) => t.pdfFile.filePath))
       let added = 0
+      let failed = 0
       for (const filePath of paths) {
         if (existing.has(filePath)) continue
         existing.add(filePath)
-        const { pageCount, fileSize } = await window.electronAPI.getPdfMeta(filePath)
-        addBatchTask({
-          id: generateId(),
-          pdfFile: {
-            filePath,
-            fileName: filePath.split(/[/\\]/).pop() || 'document.pdf',
-            pageCount,
-            fileSize,
-          },
-          status: 'pending',
-          progress: 0,
-          templateId: getAutoTemplateId(),
-        })
-        added++
+        try {
+          const { pageCount, fileSize } = await window.electronAPI.getPdfMeta(filePath)
+          addBatchTask({
+            id: generateId(),
+            pdfFile: {
+              filePath,
+              fileName: filePath.split(/[/\\]/).pop() || 'document.pdf',
+              pageCount,
+              fileSize,
+            },
+            status: 'pending',
+            progress: 0,
+            templateId: getAutoTemplateId(),
+          })
+          added++
+        } catch (err) {
+          failed++
+          console.error('跳过无法读取的 PDF:', filePath, err)
+        }
       }
       setExpanded(true)
-      toast.success(`已从文件夹导入 ${added} 个 PDF`)
+      if (failed > 0) {
+        toast.warning(`已导入 ${added} 个 PDF，跳过 ${failed} 个加密或损坏文件`)
+      } else {
+        toast.success(`已从文件夹导入 ${added} 个 PDF`)
+      }
     } catch (err) {
       toast.error('文件夹导入失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
@@ -273,31 +295,44 @@ export function BatchPanel() {
       pdfPath: string
       stamps: StampItem[]
       crossPageStamps?: CrossPageStampInput[]
+      watermark?: WatermarkConfig
       outputPath: string
     }
     const tasksWithStamps: TaskWithStamps[] = []
 
     for (const task of pendingTasks) {
-      let stampSource: { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[] } = {
+      let stampSource: {
+        stamps: StampItem[]
+        crossPageStamps: CrossPageStampInput[]
+        watermark?: WatermarkConfig
+      } = {
         stamps: [],
         crossPageStamps: [],
       }
 
       if (task.templateId) {
-        // 从模板获取印章（含骑缝章）
+        // 从模板获取印章（含骑缝章、相对页码规则展开与水印）
         const tpl = templates.find((t) => t.id === task.templateId)
         if (tpl) {
-          stampSource = resolveTemplateForExport(tpl)
+          stampSource = resolveTemplateForExport(tpl, task.pdfFile.pageCount)
         }
       }
 
-      // 模板无印章时回退到当前工作区印章
-      if (stampSource.stamps.length === 0 && stampSource.crossPageStamps.length === 0) {
+      // 模板无印章/水印时回退到当前工作区配置
+      if (
+        stampSource.stamps.length === 0 &&
+        stampSource.crossPageStamps.length === 0 &&
+        !stampSource.watermark
+      ) {
         stampSource = getCurrentStamps()
       }
 
-      if (stampSource.stamps.length === 0 && stampSource.crossPageStamps.length === 0) {
-        toast.warning(`文件 "${task.pdfFile.fileName}" 没有可用的印章：请关联模板或在当前PDF上放置印章`)
+      if (
+        stampSource.stamps.length === 0 &&
+        stampSource.crossPageStamps.length === 0 &&
+        !stampSource.watermark
+      ) {
+        toast.warning(`文件 "${task.pdfFile.fileName}" 没有可用的印章或水印：请关联模板或在当前PDF上放置印章`)
         return
       }
 
@@ -306,6 +341,7 @@ export function BatchPanel() {
         pdfPath: task.pdfFile.filePath,
         stamps: stampSource.stamps,
         crossPageStamps: stampSource.crossPageStamps,
+        watermark: stampSource.watermark,
         // BUG-06：安全输出路径，避免大写 .PDF / 路径含 .pdf 时覆盖源文件
         outputPath: buildStampedFilePath(task.pdfFile.filePath),
       })
@@ -317,11 +353,21 @@ export function BatchPanel() {
         outputOptions,
         concurrency,
       })
-      // 用返回结果同步最终状态，避免进度事件丢失导致任务卡在 processing
+      // 用返回结果同步最终状态，区分 completed / cancelled / failed
+      let cancelledCount = 0
       for (const result of results) {
+        if (result.cancelled) {
+          cancelledCount++
+          updateBatchTask(result.taskId, {
+            status: 'cancelled',
+            progress: 0,
+            error: undefined,
+          })
+          continue
+        }
         updateBatchTask(result.taskId, {
           status: result.success ? 'completed' : 'failed',
-          progress: 100,
+          progress: result.success ? 100 : 0,
           outputPath: result.outputPath,
           error: result.error,
           durationMs: result.durationMs,
@@ -331,8 +377,11 @@ export function BatchPanel() {
           toast.error(`处理失败：${result.error}`)
         }
       }
-      if (results.some((r) => r.success)) {
-        toast.success(`批量处理完成，成功 ${results.filter((r) => r.success).length} 个文件`)
+      const successCount = results.filter((r) => r.success).length
+      if (cancelledCount > 0) {
+        toast.info(`批量处理已停止：完成 ${successCount} 个，已取消 ${cancelledCount} 个`)
+      } else if (successCount > 0) {
+        toast.success(`批量处理完成，成功 ${successCount} 个文件`)
       }
     } catch (err) {
       console.error('批量处理失败:', err)
@@ -346,10 +395,10 @@ export function BatchPanel() {
   const completedCount = batchTasks.filter((t) => t.status === 'completed').length
 
   return (
-    <div className="bg-white border-t border-gray-200">
+    <div className="bg-white dark:bg-card border-t border-gray-200 dark:border-border">
       {/* 折叠头 */}
       <div
-        className="h-10 px-4 flex items-center justify-between cursor-pointer hover:bg-gray-50"
+        className="h-10 px-4 flex items-center justify-between cursor-pointer hover:bg-gray-50 dark:hover:bg-secondary/50"
         onClick={() => setExpanded(!expanded)}
       >
         <div className="flex items-center gap-2">

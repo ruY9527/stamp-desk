@@ -3,7 +3,7 @@
  * 使用 pdf.js 渲染PDF页面，支持缩放和印章拖拽放置
  */
 
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
@@ -11,6 +11,7 @@ import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { resolveCrossPageIndices } from '../../../core/pdfMath'
 import { watermarkPreviewStyle } from '../utils/watermarkDraw'
+import type { SnapLine } from '../utils/alignment'
 import type { CrossPageStampConfig } from '@shared/index'
 
 // 设置pdf.js worker
@@ -42,13 +43,14 @@ export function PdfPreview() {
   // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
   const [rendering, setRendering] = useState(false)
+  const [snapLines, setSnapLines] = useState<SnapLine[]>([])
 
-  // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态）
+  // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态），传副本防 Worker detach
   useEffect(() => {
     if (!pdfBuffer) return
     let cancelled = false
     setPdfDoc(null)
-    const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer })
+    const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer.slice(0) })
     loadingTask.promise
       .then((doc) => {
         if (!cancelled) setPdfDoc(doc)
@@ -141,8 +143,11 @@ export function PdfPreview() {
     [setZoom]
   )
 
-  // 【FEAT-13】水印预览样式（CSS 平铺），文字经 Canvas 转 PNG 后作为背景图
-  const watermarkStyle = watermark.enabled ? watermarkPreviewStyle(watermark) : null
+  // 【FEAT-13】水印预览样式（CSS 平铺），随 zoom 缩放且不变形
+  const watermarkStyle = useMemo(
+    () => (watermark.enabled ? watermarkPreviewStyle(watermark, zoom) : null),
+    [watermark, zoom]
+  )
 
   /** 点击PDF页面放置印章：按 canvas 实际像素比例计算尺寸，修正非正方形页面变形（BUG-03） */
   const handleCanvasClick = useCallback(
@@ -245,7 +250,7 @@ export function PdfPreview() {
 
   return (
     <div
-      className="flex-1 overflow-auto bg-gray-100 p-4"
+      className="flex-1 overflow-auto bg-gray-100 dark:bg-secondary/40 p-4"
       ref={containerRef}
       onWheel={handleWheel}
     >
@@ -288,9 +293,27 @@ export function PdfPreview() {
                   canvasWidth={canvasSize.width}
                   canvasHeight={canvasSize.height}
                   pageIndex={currentPage}
+                  onSnapLinesChange={setSnapLines}
                 />
               )
             })}
+
+          {/* 【FEAT-04】对齐吸附参考线（蓝色虚线） */}
+          {snapLines.map((line, idx) =>
+            line.axis === 'v' ? (
+              <div
+                key={`v-${idx}`}
+                className="absolute top-0 bottom-0 border-l border-dashed border-blue-500 pointer-events-none z-30"
+                style={{ left: line.position }}
+              />
+            ) : (
+              <div
+                key={`h-${idx}`}
+                className="absolute left-0 right-0 border-t border-dashed border-blue-500 pointer-events-none z-30"
+                style={{ top: line.position }}
+              />
+            )
+          )}
 
           {/* 印章放置预览光标提示 */}
           {selectedStampId && (

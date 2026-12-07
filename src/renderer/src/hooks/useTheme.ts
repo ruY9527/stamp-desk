@@ -43,8 +43,11 @@ export function useTheme() {
     applyTheme(next)
   }
 
-  /** 亮/暗循环切换（工具栏快速按钮） */
-  const toggle = () => setMode(mode === 'dark' ? 'light' : 'dark')
+  /** 亮/暗循环切换（工具栏快速按钮，system 暗色态下一次点击即切亮色） */
+  const toggle = () => {
+    const isCurrentlyDark = mode === 'dark' || (mode === 'system' && systemPrefersDark())
+    setMode(isCurrentlyDark ? 'light' : 'dark')
+  }
 
   // 初次挂载与模式变化时应用；system 模式监听系统偏好变化
   useEffect(() => {

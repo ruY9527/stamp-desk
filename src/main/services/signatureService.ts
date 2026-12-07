@@ -45,10 +45,10 @@ export async function verifyCert(certPath: string, password: string): Promise<Ce
     const cert = certBags.find((b) => b.cert)?.cert
     if (!cert) throw new Error('证书中未找到可用的 X.509 证书')
 
-    const subjectCN = dnField(cert.subject as unknown as forge.pki.CertificateField[], '2.5.4.3')
-      || dnField(cert.subject as unknown as forge.pki.CertificateField[], '2.5.4.10')
-    const issuerCN = dnField(cert.issuer as unknown as forge.pki.CertificateField[], '2.5.4.3')
-      || dnField(cert.issuer as unknown as forge.pki.CertificateField[], '2.5.4.10')
+    const subjectCN = dnField(cert.subject?.attributes, '2.5.4.3')
+      || dnField(cert.subject?.attributes, '2.5.4.10')
+    const issuerCN = dnField(cert.issuer?.attributes, '2.5.4.3')
+      || dnField(cert.issuer?.attributes, '2.5.4.10')
 
     return {
       subjectCN: subjectCN || '未知主体',

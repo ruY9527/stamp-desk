@@ -9,7 +9,7 @@
  * - 选中时浮动工具条（透明度/旋转输入）在 PropertyBar 单独组件呈现
  */
 
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { Rnd } from 'react-rnd'
 import { RotateCw, X } from 'lucide-react'
@@ -30,6 +30,8 @@ interface StampOverlayProps {
   canvasHeight: number
   /** 页码 */
   pageIndex: number
+  /** 对齐吸附参考线回调（由 PdfPreview 在画布层绘制） */
+  onSnapLinesChange?: (lines: SnapLine[]) => void
 }
 
 export function StampOverlay({
@@ -38,6 +40,7 @@ export function StampOverlay({
   canvasWidth,
   canvasHeight,
   pageIndex,
+  onSnapLinesChange,
 }: StampOverlayProps) {
   const updateStampPosition = useStampStore((s) => s.updateStampPosition)
   const removePageStamp = useStampStore((s) => s.removePageStamp)
@@ -47,45 +50,67 @@ export function StampOverlay({
 
   const selected = selectedPlacedStampId === stamp.id
 
-  // 【FEAT-04】对齐参考线状态
-  const [snapLines, setSnapLines] = useState<SnapLine[]>([])
-  const [rotating, setRotating] = useState(false)
+  // 拖动旋转手柄时的临时角度，仅在 mouseup 时写入一次历史栈
+  const [previewRotation, setPreviewRotation] = useState<number | null>(null)
+  const latestDegRef = useRef<number>(stamp.position.rotation)
 
   // 归一化坐标 → canvas CSS 像素坐标
   const x = stamp.position.x * canvasWidth
   const y = stamp.position.y * canvasHeight
   const width = stamp.position.width * canvasWidth
   const height = stamp.position.height * canvasHeight
+  const displayRotation = previewRotation ?? stamp.position.rotation
 
   /** 保存位置：所有坐标做 0~1 clamp，防止拖出页面后导出越界（BUG-11） */
   const commitPosition = (patch: Partial<PageStamp['position']>) => {
+    const nextWidth = clamp(patch.width ?? stamp.position.width, 0.01, 1)
+    const nextHeight = clamp(patch.height ?? stamp.position.height, 0.01, 1)
     const position = {
       ...stamp.position,
       ...patch,
-      x: clamp(patch.x ?? stamp.position.x, 0, 1),
-      y: clamp(patch.y ?? stamp.position.y, 0, 1),
-      width: clamp(patch.width ?? stamp.position.width, 0.01, 1),
-      height: clamp(patch.height ?? stamp.position.height, 0.01, 1),
+      width: nextWidth,
+      height: nextHeight,
+      x: clamp(patch.x ?? stamp.position.x, 0, Math.max(0, 1 - nextWidth)),
+      y: clamp(patch.y ?? stamp.position.y, 0, Math.max(0, 1 - nextHeight)),
     }
     // 用印章唯一 id 定位，删除/插入中间印章不会串位（BUG-11）
     updateStampPosition(pageIndex, stamp.id, position)
   }
 
   /**
-   * 【FEAT-04】旋转手柄拖动：以印章中心为轴，计算鼠标与中心的 atan2 角度。
-   * 以手柄初始位置（正上方）为 0°，顺时针为正；按住 Shift 吸附到 15° 网格。
+   * 【FEAT-04】旋转手柄拖动：使用 window 级 mousemove/mouseup，
+   * 鼠标移出手柄也不会中断；按住 Shift 吸附到 15° 网格，松手时仅记一条 Undo。
    */
-  const handleRotateMove = (e: ReactMouseEvent) => {
-    if (!rotating) return
-    const container = (e.currentTarget as HTMLElement).closest('.stamp-overlay-container')
+  const handleRotateStart = (e: ReactMouseEvent) => {
+    e.stopPropagation()
+    e.preventDefault()
+    const container = (e.currentTarget as HTMLElement).closest('.stamp-drop-zone')
     if (!container) return
     const rect = container.getBoundingClientRect()
     const cx = rect.left + x + width / 2
     const cy = rect.top + y + height / 2
-    const angle = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI + 90
-    let deg = ((angle % 360) + 360) % 360
-    if (e.shiftKey) deg = Math.round(deg / 15) * 15 % 360
-    commitPosition({ rotation: deg })
+    latestDegRef.current = stamp.position.rotation
+    setPreviewRotation(stamp.position.rotation)
+
+    const onMouseMove = (ev: MouseEvent) => {
+      const angle = (Math.atan2(ev.clientY - cy, ev.clientX - cx) * 180) / Math.PI + 90
+      let deg = ((angle % 360) + 360) % 360
+      if (ev.shiftKey) deg = (Math.round(deg / 15) * 15) % 360
+      latestDegRef.current = Math.round(deg)
+      setPreviewRotation(latestDegRef.current)
+    }
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+      setPreviewRotation(null)
+      if (latestDegRef.current !== stamp.position.rotation) {
+        commitPosition({ rotation: latestDegRef.current })
+      }
+    }
+
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
   }
 
   return (
@@ -112,7 +137,7 @@ export function StampOverlay({
           canvasWidth,
           canvasHeight
         )
-        setSnapLines(result.lines)
+        onSnapLinesChange?.(result.lines)
       }}
       onDragStop={(_e, d) => {
         // 【FEAT-04】松手时应用吸附后的坐标
@@ -128,7 +153,7 @@ export function StampOverlay({
           canvasWidth,
           canvasHeight
         )
-        setSnapLines([])
+        onSnapLinesChange?.([])
         commitPosition({ x: result.x / canvasWidth, y: result.y / canvasHeight })
       }}
       onResizeStop={(_e, _direction, ref, _delta, position) => {
@@ -153,7 +178,7 @@ export function StampOverlay({
             alt={stampConfig.name}
             className="w-full h-full object-fill pointer-events-none"
             style={{
-              transform: `rotate(${stamp.position.rotation}deg)`,
+              transform: `rotate(${displayRotation}deg)`,
               // BUG-11：使用印章自身透明度，默认 1
               opacity: stamp.position.opacity ?? 1,
             }}
@@ -164,15 +189,9 @@ export function StampOverlay({
         {/* 【FEAT-04】自由旋转手柄：位于印章正上方 */}
         {selected && (
           <div
-            className="absolute left-1/2 -top-5 -translate-x-1/2 w-4 h-4 bg-purple-500 border-2 border-white rounded-full cursor-grab shadow z-20"
+            className="absolute left-1/2 -top-5 -translate-x-1/2 w-4 h-4 bg-purple-500 border-2 border-white rounded-full cursor-grab active:cursor-grabbing shadow z-20"
             title="拖动旋转（按住 Shift 吸附 15°）"
-            onMouseDown={(e) => {
-              e.stopPropagation()
-              setRotating(true)
-            }}
-            onMouseMove={handleRotateMove}
-            onMouseUp={() => setRotating(false)}
-            onMouseLeave={() => setRotating(false)}
+            onMouseDown={handleRotateStart}
           />
         )}
 
@@ -210,11 +229,6 @@ export function StampOverlay({
               : 'border-blue-400/50 group-hover:border-blue-500'
           }`}
         />
-
-        {/* 【FEAT-04】对齐参考线（相对 Rnd 定位容器的绝对线，由父层渲染更准；这里保留占位） */}
-        {snapLines.length > 0 && (
-          <div className="absolute inset-0 pointer-events-none" data-snap-lines={snapLines.length} />
-        )}
       </div>
     </Rnd>
   )

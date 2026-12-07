@@ -3,7 +3,7 @@
  * 管理印章库、模板、骑缝章配置
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Pencil, Scissors, Download, Upload, Sparkles, Search, X, CalendarDays, PenLine, Star } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType } from '../utils/file'
@@ -79,6 +79,13 @@ export function StampPanel() {
   const [showDateStamp, setShowDateStamp] = useState(false)
   const [showSignaturePad, setShowSignaturePad] = useState(false)
 
+  // 查看的模板若被删除，安全退出详情页（不在 render 期直接 setState）
+  useEffect(() => {
+    if (viewingTemplateId && !templates.some((t) => t.id === viewingTemplateId)) {
+      setViewingTemplateId(null)
+    }
+  }, [viewingTemplateId, templates])
+
   /** 添加印章(从文件选择)：BUG-07 按真实 MIME 类型记录并解码 */
   const handleAddStamp = async () => {
     const filePath = await window.electronAPI.selectStamp()
@@ -93,16 +100,17 @@ export function StampPanel() {
       // 获取图片实际尺寸（用真实 MIME 解码 bmp/webp）
       const { width, height } = await getImageSize(base64, mimeType)
 
+      const name = filePath.split(/[/\\]/).pop() || '印章'
       const config: StampConfig = {
         id: generateId(),
-        name: filePath.split(/[/\\]/).pop() || '印章',
+        name,
         imageBase64: base64,
         imagePath: filePath,
         mimeType,
         defaultWidth: width,
         defaultHeight: height,
-        // 【FEAT-07/02】新增可选字段：默认分类与物理尺寸（旧数据无此字段时按 40mm 兜底）
-        category: '未分类',
+        // 【FEAT-07/02】按名称关键词自动推断分类
+        category: categoryForName(name),
         createdAt: Date.now(),
       }
 
@@ -563,10 +571,7 @@ export function StampPanel() {
         {/* 模板详情 */}
         {activeTab === 'templates' && viewingTemplateId && (() => {
           const tpl = templates.find((t) => t.id === viewingTemplateId)
-          if (!tpl) {
-            setViewingTemplateId(null)
-            return null
-          }
+          if (!tpl) return null
           // 按页码分组
           const stampsByPage: Record<number, typeof tpl.stamps> = {}
           for (const stamp of tpl.stamps) {
@@ -805,32 +810,32 @@ export function StampPanel() {
                     </select>
                   </label>
 
-                  {/* 【FEAT-01】自定义页码范围（0 基，仅 custom 模式显示） */}
+                  {/* 【FEAT-01】自定义页码范围（UI 按 1 基显示，存储为 0 基，仅 custom 模式显示） */}
                   {(cps.pageRangeMode ?? (cps.startPage != null || cps.endPage != null ? 'custom' : 'all')) === 'custom' && (
-                    <div className="flex items-center gap-2 text-xs text-gray-600">
+                    <div className="flex items-center gap-2 text-xs text-gray-600 dark:text-muted-foreground">
                       <span className="w-14">页码范围</span>
                       <input
                         type="number"
-                        min={0}
-                        max={maxPage}
-                        value={cps.startPage ?? 0}
+                        min={1}
+                        max={maxPage + 1}
+                        value={(cps.startPage ?? 0) + 1}
                         onChange={(e) =>
-                          handleUpdateCrossPage(cps.id, { startPage: Number(e.target.value) })
+                          handleUpdateCrossPage(cps.id, { startPage: Math.max(0, Number(e.target.value) - 1) })
                         }
-                        className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
-                        title="起始页（从1开始显示）"
+                        className="w-14 border border-gray-200 dark:border-border rounded px-1 py-0.5 text-xs bg-transparent"
+                        title="起始页（从 1 开始）"
                       />
                       <span>至</span>
                       <input
                         type="number"
-                        min={0}
-                        max={maxPage}
-                        value={cps.endPage ?? maxPage}
+                        min={1}
+                        max={maxPage + 1}
+                        value={(cps.endPage ?? maxPage) + 1}
                         onChange={(e) =>
-                          handleUpdateCrossPage(cps.id, { endPage: Number(e.target.value) })
+                          handleUpdateCrossPage(cps.id, { endPage: Math.max(0, Number(e.target.value) - 1) })
                         }
-                        className="w-14 border border-gray-200 rounded px-1 py-0.5 text-xs"
-                        title="结束页（从1开始显示）"
+                        className="w-14 border border-gray-200 dark:border-border rounded px-1 py-0.5 text-xs bg-transparent"
+                        title="结束页（从 1 开始）"
                       />
                     </div>
                   )}

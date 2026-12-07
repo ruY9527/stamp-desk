@@ -80,12 +80,12 @@ jobs:
           - target: win-x64
             os: windows-latest
             builder_args: --win --x64
-          # macOS 统一用 macos-14 分别构建两种架构，避开已下线的 macos-13
+          # macos-14 已于 2026-11-02 退役；arm64 用 macos-15，Intel 用 macos-15-intel
           - target: mac-arm64
-            os: macos-14
+            os: macos-15
             builder_args: --mac --arm64
           - target: mac-x64
-            os: macos-14
+            os: macos-15-intel
             builder_args: --mac --x64
         # 手动触发时按 platform 过滤：matrix 层允许引用 inputs（job 级 if 不行）
         # 选 win → 排除两个 mac；选 mac → 排除 win；all 或 Tag 触发 → 排除不存在的值（等于不过滤）

@@ -1,22 +1,49 @@
 /**
- * 热文件夹监控服务（FEAT-10）
- * 使用 Node 原生 fs.watch 监控目录，500ms 防抖 + 文件写入完成检测，
- * 检测到新 PDF 后自动套用绑定模板盖章并输出到指定目录。
+ * 热文件夹监控服务（FEAT-10 / FEAT-22 多规则升级）
  *
- * 设计要点：
- * - 零原生编译依赖，全部使用 Node 内置 fs/path；
- * - 通过 setLogEmitter 注入日志发射器（IPC 层注入 webContents.send），避免服务层直接依赖 electron BrowserWindow；
- * - 配置持久化复用 storageService；
- * - processed/ 与输出目录内文件不处理，已处理文件去重防止重复触发。
+ * 使用 Node 原生 fs.watch 监控目录，500ms 防抖 + 文件写入完成检测，
+ * 检测到新 PDF 后自动套用该规则绑定的模板盖章并按规则输出。
+ *
+ * 【FEAT-22】由「单条监控」重构为「多规则引擎」：
+ * - 每条规则独立持有 fs.FSWatcher、防抖定时器、已处理集合（互不干扰）；
+ * - 启动时自动把 v1.1 的 watch-config.json 迁移为 1 条默认规则；
+ * - 禁止同一目录被两条启用规则同时监控（防止竞争写入）；
+ * - 支持整体暂停 / 恢复（供系统托盘菜单使用）。
+ *
+ * 零原生编译依赖，全部使用 Node 内置 fs/path。
  */
 
 import fs from 'fs'
 import path from 'path'
-import type { WatchConfig, WatchLogEntry, WatchStatus, StampTemplate, StampConfig } from '../../types'
+import { Notification } from 'electron'
+import type {
+  WatchConfig,
+  WatchLogEntry,
+  WatchStatusSummary,
+  WatchRule,
+  StampTemplate,
+  StampConfig,
+} from '../../types'
 import { buildOutputPath, resolveConflictPath } from '../../core/batchOutput'
 import { resolvePageRule } from '../../core/pageRules'
+import {
+  validateWatchRules,
+  normalizeWatchRule,
+  migrateLegacyWatchConfig,
+  findWatchDirConflict,
+  shouldProcessWatchFile,
+  DEFAULT_WATCH_NAME_PATTERN,
+  DEFAULT_WATCH_CONFLICT_STRATEGY,
+} from '../../core/watchRules'
+import { nextSerialStartNumber } from '../../core/dynamicStamp'
 import * as storageService from './storageService'
 import * as pdfService from './pdfService'
+import { appendAuditRecordFromFile, hashFile } from './auditService'
+import {
+  renderDynamicStampsHeadless,
+  searchKeywordsHeadless,
+  rasterizePdfHeadless,
+} from '../headlessWorker'
 import type { StampDrawItem, CrossPageDrawItem } from './pdfService'
 
 /** 防抖时长（ms） */
@@ -34,34 +61,99 @@ export function setLogEmitter(emitter: LogEmitter | null): void {
   logEmitter = emitter
 }
 
-function emitLog(fileName: string, status: 'success' | 'failed', message: string): void {
-  const entry: WatchLogEntry = { time: Date.now(), fileName, status, message }
-  // 同时写入应用日志（若 logService 已初始化，由 index.ts 注入；此处用 console 保底）
+/** 单条规则的运行时状态 */
+interface WatchRuleRuntime {
+  rule: WatchRule
+  watcher: fs.FSWatcher | null
+  /** filePath -> timer */
+  debounceTimers: Map<string, NodeJS.Timeout>
+  /** 已处理文件（不移动原文件时防止重复触发） */
+  processedFiles: Set<string>
+  /** 本服务生成的输出（防止 outputDir === watchDir 时死循环） */
+  generatedOutputs: Set<string>
+  /** 正在处理中的文件 */
+  inProgress: Set<string>
+}
+
+/** 规则 ID → 运行时 */
+const runtimes = new Map<string, WatchRuleRuntime>()
+/** 当前规则列表（与磁盘 watch-rules.json 同步） */
+let rules: WatchRule[] = []
+/** 是否已从磁盘加载过（避免重复迁移） */
+let rulesLoaded = false
+/** 全局暂停标记（托盘「暂停全部监控」） */
+let allPaused = false
+
+/** 【FEAT-29】桌面通知 3 秒聚合缓冲区，避免大批量投递弹窗轰炸 */
+let notifyTimer: NodeJS.Timeout | null = null
+let notifyOkCount = 0
+let notifyFailCount = 0
+let notifyLastRuleName = ''
+
+function queueWatchNotification(rule: WatchRule, status: 'success' | 'failed'): void {
+  if (rule.notify === false) return
+  if (!Notification.isSupported()) return
+  if (status === 'success') notifyOkCount++
+  else notifyFailCount++
+  notifyLastRuleName = rule.name
+  if (notifyTimer) return
+  notifyTimer = setTimeout(() => {
+    const ok = notifyOkCount
+    const fail = notifyFailCount
+    const title = notifyLastRuleName ? `StampDesk · ${notifyLastRuleName}` : 'StampDesk 热文件夹'
+    notifyOkCount = 0
+    notifyFailCount = 0
+    notifyTimer = null
+    const parts: string[] = []
+    if (ok > 0) parts.push(`成功自动盖章 ${ok} 份`)
+    if (fail > 0) parts.push(`失败 ${fail} 份`)
+    if (parts.length > 0) {
+      try {
+        new Notification({ title, body: parts.join('，') }).show()
+      } catch {
+        // 忽略系统通知权限异常
+      }
+    }
+  }, 3000)
+}
+
+/** 写一条监控日志（带规则来源） */
+function emitLog(
+  rule: { id: string; name: string } | null,
+  fileName: string,
+  status: 'success' | 'failed',
+  message: string
+): void {
+  const entry: WatchLogEntry = {
+    time: Date.now(),
+    fileName,
+    status,
+    message,
+    ruleId: rule?.id,
+    ruleName: rule?.name,
+  }
   console.log(`[watch] ${status === 'success' ? 'OK' : 'ERR'} ${fileName}: ${message}`)
   logEmitter?.(entry)
 }
 
-/** 当前 fs.watch 句柄 */
-let currentWatcher: fs.FSWatcher | null = null
-/** 当前配置 */
-let currentConfig: WatchConfig | null = null
-/** 防抖定时器：filePath -> timer */
-const debounceTimers = new Map<string, NodeJS.Timeout>()
-/** 已处理文件集合（按绝对路径去重，仅当不移动原文件时防止重复触发） */
-const processedFiles = new Set<string>()
-/** 本服务生成的输出文件集合（防止 outputDir === watchDir 时死循环） */
-const generatedOutputs = new Set<string>()
-/** 正在处理中的文件（防止同一次写入多次触发） */
-const inProgress = new Set<string>()
+/** 查询监控状态汇总 */
+export function getWatchStatus(): WatchStatusSummary {
+  const enabledRules = rules.filter((r) => r.enabled)
+  const runningCount = Array.from(runtimes.values()).filter((rt) => rt.watcher !== null).length
+  return {
+    running: runningCount > 0,
+    runningCount,
+    rules: enabledRules,
+  }
+}
 
-/** 查询监控状态 */
-export function getWatchStatus(): WatchStatus {
-  return { running: currentWatcher !== null, config: currentConfig }
+/** 当前规则列表（只读快照） */
+export function getRules(): WatchRule[] {
+  return rules.map((r) => ({ ...r }))
 }
 
 /**
  * 等待文件写入完成：连续两次 stat.size 相同即认为外部程序写完。
- * @returns 是否可安全读取
  */
 async function waitUntilSettled(filePath: string): Promise<boolean> {
   let lastSize = -1
@@ -71,7 +163,7 @@ async function waitUntilSettled(filePath: string): Promise<boolean> {
       if (stat.size === lastSize && stat.size > 0) return true
       lastSize = stat.size
     } catch {
-      return false // 文件已消失（被移走/删除）
+      return false
     }
     await new Promise((r) => setTimeout(r, SETTLE_INTERVAL_MS))
   }
@@ -80,28 +172,30 @@ async function waitUntilSettled(filePath: string): Promise<boolean> {
 
 /**
  * 将模板中的 PageStamp / CrossPageStampConfig 解析为 pdfService 可直接使用的绘制项。
- * 复用 storageService 加载印章库拿到每张章的 imageBase64（主进程内，无需跨 IPC）。
  */
 function resolveTemplateDrawItems(
   template: StampTemplate,
   stampConfigs: StampConfig[],
-  pageCount: number
+  pageCount: number,
+  dynamicOverride?: Record<string, { base64: string; width: number; height: number }>
 ): { stamps: StampDrawItem[]; crossPageStamps: CrossPageDrawItem[] } {
   const byId = new Map(stampConfigs.map((c) => [c.id, c]))
+  const getImg = (cfg: StampConfig) => dynamicOverride?.[cfg.id]?.base64 || cfg.imageBase64
   const stamps: StampDrawItem[] = []
   for (const ps of template.stamps || []) {
     const config = byId.get(ps.stampConfigId)
     if (!config) continue
+    const imageBase64 = getImg(config)
     if (ps.pageRule) {
       const targetPages = resolvePageRule(ps.pageRule, pageCount)
       for (const pageIndex of targetPages) {
         stamps.push({
-          imageBase64: config.imageBase64,
+          imageBase64,
           position: { ...ps.position, pageIndex },
         })
       }
     } else {
-      stamps.push({ imageBase64: config.imageBase64, position: ps.position })
+      stamps.push({ imageBase64, position: ps.position })
     }
   }
   const crossPageStamps: CrossPageDrawItem[] = []
@@ -109,7 +203,7 @@ function resolveTemplateDrawItems(
     const config = byId.get(cps.stampConfigId)
     if (!config) continue
     crossPageStamps.push({
-      imageBase64: config.imageBase64,
+      imageBase64: getImg(config),
       side: cps.side,
       heightPercent: cps.heightPercent,
       topPercent: cps.topPercent,
@@ -117,149 +211,445 @@ function resolveTemplateDrawItems(
       pageRangeMode: cps.pageRangeMode,
       startPage: cps.startPage,
       endPage: cps.endPage,
+      blendMode: cps.blendMode,
     })
   }
   return { stamps, crossPageStamps }
 }
 
-/** 处理单个被监控到的文件 */
-async function processFile(filePath: string, config: WatchConfig): Promise<void> {
+/** 处理单条规则捕获到的文件 */
+async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise<void> {
+  const { rule } = runtime
   const resolvedInput = path.resolve(filePath)
   const fileName = path.basename(filePath)
-  if (inProgress.has(resolvedInput) || processedFiles.has(resolvedInput) || generatedOutputs.has(resolvedInput)) {
+  if (
+    runtime.inProgress.has(resolvedInput) ||
+    runtime.processedFiles.has(resolvedInput) ||
+    runtime.generatedOutputs.has(resolvedInput)
+  ) {
     return
   }
-  inProgress.add(resolvedInput)
+  runtime.inProgress.add(resolvedInput)
 
   try {
-    // 等待外部程序写完
     const settled = await waitUntilSettled(filePath)
     if (!settled) {
-      emitLog(fileName, 'failed', '文件写入未完成或已被移走')
+      emitLog(rule, fileName, 'failed', '文件写入未完成或已被移走')
       return
     }
 
-    // 加载绑定模板与印章库
-    const template = await storageService.loadTemplate(config.templateId)
+    const template = await storageService.loadTemplate(rule.templateId)
     if (!template) {
-      emitLog(fileName, 'failed', `绑定模板不存在：${config.templateId}`)
+      emitLog(rule, fileName, 'failed', `绑定模板不存在：${rule.templateId}`)
       return
     }
     const stampConfigs = await storageService.loadStamps()
     const { pageCount } = await pdfService.getPdfMeta(filePath)
-    const { stamps, crossPageStamps } = resolveTemplateDrawItems(template, stampConfigs, pageCount)
 
-    // 盖章（含模板水印）并按 rename 冲突策略安全输出
-    const pdfBytes = await pdfService.stampPdfFile(
+    // 【FEAT-29】判断是否需要拉起无头渲染器（动态章实时重绘 / 关键字定位 / 扁平化）
+    const usedStampIds = new Set<string>([
+      ...(template.stamps || []).map((s) => s.stampConfigId),
+      ...(template.crossPageStamps || []).map((c) => c.stampConfigId),
+      ...(template.keywordRules || []).map((k) => k.stampConfigId),
+    ])
+    const dynamicConfigs = stampConfigs.filter(
+      (c) => usedStampIds.has(c.id) && !!c.dynamicSpec
+    )
+    let dynamicOverride: Record<string, { base64: string; width: number; height: number }> | undefined
+    if (dynamicConfigs.length > 0) {
+      const hasQr = dynamicConfigs.some((c) => c.dynamicSpec?.kind === 'qr')
+      const sourceSha = hasQr ? await hashFile(filePath) : undefined
+      dynamicOverride = await renderDynamicStampsHeadless(
+        dynamicConfigs.map((c) => ({ id: c.id, spec: c.dynamicSpec! })),
+        {
+          fileName,
+          pageCount,
+          sha256: sourceSha,
+          indexOffset: 0,
+          date: new Date(),
+        }
+      )
+    }
+
+    const { stamps, crossPageStamps } = resolveTemplateDrawItems(
+      template,
+      stampConfigs,
+      pageCount,
+      dynamicOverride
+    )
+
+    // 【FEAT-29】模板含关键字定位规则时通过无头渲染器解析坐标
+    if (template.keywordRules && template.keywordRules.length > 0) {
+      const rawBytes = await fs.promises.readFile(filePath)
+      const byId = new Map(stampConfigs.map((c) => [c.id, c]))
+      const kwPositions = await searchKeywordsHeadless(
+        new Uint8Array(rawBytes),
+        template.keywordRules,
+        stampConfigs.map((c) => ({
+          id: c.id,
+          defaultWidth: dynamicOverride?.[c.id]?.width || c.defaultWidth,
+          defaultHeight: dynamicOverride?.[c.id]?.height || c.defaultHeight,
+        }))
+      )
+      for (const hit of kwPositions) {
+        const cfg = byId.get(hit.stampConfigId)
+        if (!cfg) continue
+        stamps.push({
+          imageBase64: dynamicOverride?.[cfg.id]?.base64 || cfg.imageBase64,
+          position: hit.position,
+        })
+      }
+    }
+
+    let pdfBytes = await pdfService.stampPdfFile(
       filePath,
       stamps,
       crossPageStamps,
       template.watermark
     )
+
+    // 【FEAT-29】规则开启扁平化时通过无头渲染器栅格化再重建 PDF
+    let flattened = false
+    if (rule.flatten) {
+      const pages = await rasterizePdfHeadless(pdfBytes, rule.flattenDpi || 200)
+      pdfBytes = await pdfService.createFlattenedPdf(pages)
+      flattened = true
+    }
+
+    // 【FEAT-22】按规则的文件名模板与冲突策略输出
+    const conflictStrategy = rule.conflictStrategy || DEFAULT_WATCH_CONFLICT_STRATEGY
     const desired = buildOutputPath(
       filePath,
       {
-        outputDir: config.outputDir,
-        namePattern: '{name}_盖章',
-        conflictStrategy: 'rename',
+        outputDir: rule.outputDir,
+        namePattern: rule.namePattern || DEFAULT_WATCH_NAME_PATTERN,
+        conflictStrategy,
       },
       0
     )
-    const outputPath =
-      resolveConflictPath(desired, 'rename', (p) => {
-        try { return fs.existsSync(p) } catch { return false }
-      }) || desired
+    const exists = (p: string): boolean => {
+      try {
+        return fs.existsSync(p)
+      } catch {
+        return false
+      }
+    }
+    const resolvedOutput = resolveConflictPath(desired, conflictStrategy, exists)
+    if (resolvedOutput === null) {
+      emitLog(rule, fileName, 'failed', `同名文件已存在，按「跳过」策略未输出：${path.basename(desired)}`)
+      if (!rule.moveToProcessed) runtime.processedFiles.add(resolvedInput)
+      return
+    }
+    const outputPath = resolvedOutput
 
-    // 先登记输出路径再写盘，防止 outputDir === watchDir 时触发死循环
-    generatedOutputs.add(path.resolve(outputPath))
+    runtime.generatedOutputs.add(path.resolve(outputPath))
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
     await fs.promises.writeFile(outputPath, pdfBytes)
 
-    // 可选：把原文件移入 processed/ 子目录；移走后不再永久占用 processedFiles，允许后续同名新文件
-    if (config.moveToProcessed) {
-      const processedDir = path.join(config.watchDir, 'processed')
+    if (rule.moveToProcessed) {
+      const processedDir = path.join(rule.watchDir, 'processed')
       await fs.promises.mkdir(processedDir, { recursive: true })
       const targetProcessed =
-        resolveConflictPath(path.join(processedDir, fileName), 'rename', (p) => {
-          try { return fs.existsSync(p) } catch { return false }
-        }) || path.join(processedDir, fileName)
+        resolveConflictPath(path.join(processedDir, fileName), 'rename', exists) ||
+        path.join(processedDir, fileName)
       await fs.promises.rename(filePath, targetProcessed)
     } else {
-      processedFiles.add(resolvedInput)
+      runtime.processedFiles.add(resolvedInput)
     }
 
-    emitLog(fileName, 'success', `已盖章输出：${outputPath}`)
+    // 【FEAT-29】动态编号章处理成功后自动递增 startNumber 并持久化
+    const serialUsed = dynamicConfigs.filter((c) => c.dynamicSpec?.kind === 'serial')
+    if (serialUsed.length > 0) {
+      const updated = stampConfigs.map((c) => {
+        if (c.dynamicSpec?.kind === 'serial' && usedStampIds.has(c.id)) {
+          return {
+            ...c,
+            dynamicSpec: {
+              ...c.dynamicSpec,
+              startNumber: nextSerialStartNumber(c.dynamicSpec, 1),
+            },
+          }
+        }
+        return c
+      })
+      await storageService.saveStamps(updated)
+    }
+
+    emitLog(rule, fileName, 'success', `已盖章输出：${outputPath}`)
+    queueWatchNotification(rule, 'success')
+    // 【FEAT-23】写入签章台账
+    void appendAuditRecordFromFile({
+      source: 'watch',
+      sourceFilePath: filePath,
+      outputPath,
+      pageCount,
+      stampNames: template.stamps
+        .map((s) => stampConfigs.find((c) => c.id === s.stampConfigId)?.name || '')
+        .filter(Boolean),
+      templateName: template.name,
+      flattened,
+      signed: false,
+      watermarked: !!template.watermark?.enabled,
+      status: 'success',
+    })
   } catch (err) {
     const message = err instanceof Error ? err.message : '未知错误'
-    emitLog(fileName, 'failed', message)
+    emitLog(rule, fileName, 'failed', message)
+    queueWatchNotification(rule, 'failed')
+    // 【FEAT-29】失败文件移入 failed/ 隔离目录并附错误说明，防止反复重试阻塞
+    if (rule.moveFailedToDir !== false) {
+      try {
+        const failedDir = path.join(rule.watchDir, 'failed')
+        await fs.promises.mkdir(failedDir, { recursive: true })
+        const existsFn = (p: string) => {
+          try {
+            return fs.existsSync(p)
+          } catch {
+            return false
+          }
+        }
+        const targetFailed =
+          resolveConflictPath(path.join(failedDir, fileName), 'rename', existsFn) ||
+          path.join(failedDir, fileName)
+        await fs.promises.rename(filePath, targetFailed)
+        await fs.promises.writeFile(
+          `${targetFailed}.error.txt`,
+          `时间：${new Date().toISOString()}\n规则：${rule.name}\n错误：${message}\n`,
+          'utf-8'
+        )
+      } catch {
+        runtime.processedFiles.add(resolvedInput)
+      }
+    }
+    void appendAuditRecordFromFile({
+      source: 'watch',
+      sourceFilePath: filePath,
+      outputPath: '',
+      pageCount: 0,
+      stampNames: [],
+      templateName: '',
+      status: 'failed',
+      error: message,
+    })
   } finally {
-    inProgress.delete(resolvedInput)
+    runtime.inProgress.delete(resolvedInput)
+  }
+}
+
+/** 为单条规则启动 fs.watch */
+function startRuntime(rule: WatchRule): void {
+  stopRuntime(rule.id)
+  const runtime: WatchRuleRuntime = {
+    rule,
+    watcher: null,
+    debounceTimers: new Map(),
+    processedFiles: new Set(),
+    generatedOutputs: new Set(),
+    inProgress: new Set(),
+  }
+  try {
+    runtime.watcher = fs.watch(rule.watchDir, { recursive: !!rule.recursive }, (_eventType, filename) => {
+      if (!filename) return
+      const rel = String(filename)
+      // 忽略 processed/ 与 failed/ 隔离目录内的文件事件
+      if (/^(processed|failed)[\\/]/i.test(rel)) return
+      const base = path.basename(rel)
+      if (!shouldProcessWatchFile(base, rule)) return
+      const fullPath = path.join(rule.watchDir, rel)
+      const existing = runtime.debounceTimers.get(fullPath)
+      if (existing) clearTimeout(existing)
+      const timer = setTimeout(() => {
+        runtime.debounceTimers.delete(fullPath)
+        void processFile(runtime, fullPath)
+      }, DEBOUNCE_MS)
+      runtime.debounceTimers.set(fullPath, timer)
+    })
+    runtime.watcher.on('error', (err) => {
+      emitLog(rule, '', 'failed', `监控出错：${err instanceof Error ? err.message : String(err)}`)
+    })
+    runtimes.set(rule.id, runtime)
+    emitLog(rule, '', 'success', `已启动监控：${rule.watchDir}`)
+  } catch (err) {
+    emitLog(rule, '', 'failed', `监控目录不可用：${rule.watchDir}（${err instanceof Error ? err.message : '未知错误'}）`)
+  }
+}
+
+/** 停止并释放单条规则运行时 */
+function stopRuntime(ruleId: string): void {
+  const runtime = runtimes.get(ruleId)
+  if (!runtime) return
+  if (runtime.watcher) {
+    try {
+      runtime.watcher.close()
+    } catch {
+      // 忽略关闭异常
+    }
+    runtime.watcher = null
+  }
+  for (const timer of runtime.debounceTimers.values()) clearTimeout(timer)
+  runtime.debounceTimers.clear()
+  runtimes.delete(ruleId)
+}
+
+/** 停止全部规则运行时（保留规则配置） */
+export function stopAllRuntimes(): void {
+  for (const id of Array.from(runtimes.keys())) stopRuntime(id)
+}
+
+/** 整体暂停全部监控（托盘菜单） */
+export function pauseAll(): void {
+  allPaused = true
+  stopAllRuntimes()
+}
+
+/** 整体恢复全部监控（托盘菜单） */
+export async function resumeAll(): Promise<void> {
+  allPaused = false
+  await ensureRulesLoaded()
+  for (const rule of rules) {
+    if (rule.enabled) startRuntime(rule)
+  }
+}
+
+/** 是否处于整体暂停状态 */
+export function isPaused(): boolean {
+  return allPaused
+}
+
+/**
+ * 从磁盘加载规则，并完成 v1.1 单条配置迁移（只做一次）。
+ */
+async function ensureRulesLoaded(): Promise<void> {
+  if (rulesLoaded) return
+  rulesLoaded = true
+
+  const stored = await storageService.loadWatchRules()
+  const legacy = await storageService.loadWatchConfig()
+  const migrated = migrateLegacyWatchConfig(legacy, stored)
+  rules = migrated ? [...stored, migrated] : stored
+
+  if (migrated) {
+    await storageService.saveWatchRules(rules)
+    // 迁移完成后清理旧文件，避免下次重复迁移
+    await storageService.clearWatchConfig()
+  }
+}
+
+/** 持久化并返回最新规则列表 */
+async function persistRules(): Promise<WatchRule[]> {
+  await storageService.saveWatchRules(rules)
+  return getRules()
+}
+
+/**
+ * 【FEAT-22】列出全部规则（首次调用会触发旧配置迁移）。
+ */
+export async function listRules(): Promise<WatchRule[]> {
+  await ensureRulesLoaded()
+  return getRules()
+}
+
+/**
+ * 【FEAT-22】新增 / 更新单条规则：
+ * - 校验字段与目录冲突；
+ * - enabled 的规则立即（重新）启动监控；
+ * - 已停用的规则释放运行时。
+ */
+export async function saveRule(input: WatchRule): Promise<WatchRule[]> {
+  await ensureRulesLoaded()
+  const normalized = normalizeWatchRule({
+    ...input,
+    id: input.id || `rule_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+  }) as WatchRule
+
+  // 目录存在性校验（启用时才拦截，便于先保存草稿）
+  if (normalized.enabled) {
+    try {
+      const stat = await fs.promises.stat(normalized.watchDir)
+      if (!stat.isDirectory()) throw new Error('不是目录')
+    } catch {
+      throw new Error(`监控目录不可用：${normalized.watchDir}`)
+    }
+  }
+
+  const nextRules = rules.filter((r) => r.id !== normalized.id)
+  nextRules.push(normalized)
+  const validation = validateWatchRules(nextRules)
+  if (!validation.ok) throw new Error(validation.errors.join('；'))
+
+  const existed = rules.some((r) => r.id === normalized.id)
+  rules = existed
+    ? rules.map((r) => (r.id === normalized.id ? normalized : r))
+    : [...rules, normalized]
+
+  if (normalized.enabled && !allPaused) startRuntime(normalized)
+  else stopRuntime(normalized.id)
+
+  return persistRules()
+}
+
+/** 【FEAT-22】删除规则（同时释放运行时） */
+export async function deleteRule(ruleId: string): Promise<WatchRule[]> {
+  await ensureRulesLoaded()
+  stopRuntime(ruleId)
+  rules = rules.filter((r) => r.id !== ruleId)
+  return persistRules()
+}
+
+/** 【FEAT-22】单条规则启停 */
+export async function toggleRule(ruleId: string, enabled: boolean): Promise<WatchRule[]> {
+  await ensureRulesLoaded()
+  const target = rules.find((r) => r.id === ruleId)
+  if (!target) return getRules()
+  return saveRule({ ...target, enabled })
+}
+
+/** 查找同目录冲突（供 UI 提前提示，纯逻辑在 core/watchRules） */
+export function findConflict(ruleId: string, watchDir: string): WatchRule | null {
+  return findWatchDirConflict(rules, { id: ruleId, watchDir })
+}
+
+/**
+ * 应用启动时恢复全部启用规则。
+ * 【FEAT-22】若存在启用规则且用户尚未确认过托盘偏好，默认开启「关闭窗口最小化到托盘」。
+ */
+export async function restoreWatch(): Promise<void> {
+  await ensureRulesLoaded()
+  const enabled = rules.filter((r) => r.enabled)
+  for (const rule of enabled) startRuntime(rule)
+
+  if (enabled.length > 0) {
+    const prefs = await storageService.loadAppPrefs()
+    if (!prefs.trayPrompted) {
+      await storageService.saveAppPrefs({ minimizeToTray: true, trayPrompted: true })
+    }
   }
 }
 
 /**
- * 启动热文件夹监控。
- * @param config 监控配置（目录、输出目录、模板 ID、是否移动原文件）
+ * 【FEAT-10 兼容】旧版单条监控启动：
+ * 内部映射为「写入/更新 1 条默认规则并启用」，不再直接持有单例 watcher。
  */
 export async function startWatch(config: WatchConfig): Promise<void> {
-  // 先停掉旧监控
-  stopWatch()
-
-  // 校验目录存在
-  try {
-    const stat = await fs.promises.stat(config.watchDir)
-    if (!stat.isDirectory()) throw new Error('监控路径不是目录')
-  } catch {
-    throw new Error(`监控目录不可用：${config.watchDir}`)
-  }
-
-  currentConfig = config
-  processedFiles.clear()
-  generatedOutputs.clear()
-
-  // 用 fs.watch 监控目录（非递归，监控目录层面的新增文件事件）
-  currentWatcher = fs.watch(config.watchDir, (_eventType, filename) => {
-    if (!filename) return
-    const lower = filename.toLowerCase()
-    // 过滤：仅处理 .pdf，且排除 processed 目录内的文件
-    if (!lower.endsWith('.pdf')) return
-    const fullPath = path.join(config.watchDir, filename)
-    // 防抖：同一文件 500ms 内的多次事件合并为一次
-    const existing = debounceTimers.get(fullPath)
-    if (existing) clearTimeout(existing)
-    const timer = setTimeout(() => {
-      debounceTimers.delete(fullPath)
-      void processFile(fullPath, config)
-    }, DEBOUNCE_MS)
-    debounceTimers.set(fullPath, timer)
-  })
-
-  // 持久化配置，便于应用重启后恢复
-  await storageService.saveWatchConfig(config)
-  emitLog('', 'success', `已启动监控：${config.watchDir}`)
+  await ensureRulesLoaded()
+  const existing = rules.find((r) => r.watchDir === config.watchDir)
+  const rule: WatchRule = normalizeWatchRule({
+    id: existing?.id || `rule_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    name: existing?.name || `${path.basename(config.watchDir) || '热文件夹'} 自动盖章`,
+    enabled: true,
+    watchDir: config.watchDir,
+    outputDir: config.outputDir,
+    templateId: config.templateId,
+    moveToProcessed: config.moveToProcessed,
+    namePattern: existing?.namePattern,
+    conflictStrategy: existing?.conflictStrategy,
+  }) as WatchRule
+  await saveRule(rule)
 }
 
-/** 停止热文件夹监控 */
+/** 【FEAT-10 兼容】旧版停止监控：停用并释放全部规则 */
 export function stopWatch(): void {
-  if (currentWatcher) {
-    currentWatcher.close()
-    currentWatcher = null
-  }
-  for (const timer of debounceTimers.values()) clearTimeout(timer)
-  debounceTimers.clear()
-  currentConfig = null
-  void storageService.clearWatchConfig()
-}
-
-/** 应用启动时恢复上次监控配置（可选自动重启） */
-export async function restoreWatch(): Promise<void> {
-  const saved = await storageService.loadWatchConfig()
-  if (saved) {
-    try {
-      await startWatch(saved)
-    } catch {
-      // 目录失效时清除配置，不阻塞启动
-      await storageService.clearWatchConfig()
-    }
-  }
+  stopAllRuntimes()
+  rules = rules.map((r) => ({ ...r, enabled: false }))
+  void storageService.saveWatchRules(rules)
 }

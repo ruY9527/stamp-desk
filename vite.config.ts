@@ -49,6 +49,18 @@ export default defineConfig({
           },
         },
       },
+      {
+        // 【FEAT-29】无头渲染 Worker 专用 Preload
+        entry: '../preload/workerPreload.ts',
+        vite: {
+          build: {
+            outDir: '../../dist-electron/preload',
+            rollupOptions: {
+              external: ['electron'],
+            },
+          },
+        },
+      },
     ]),
     electronRenderer(),
   ],
@@ -63,5 +75,11 @@ export default defineConfig({
   build: {
     outDir: '../../dist',
     emptyOutDir: true,
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, 'src/renderer/index.html'),
+        worker: path.resolve(__dirname, 'src/renderer/worker.html'),
+      },
+    },
   },
 })

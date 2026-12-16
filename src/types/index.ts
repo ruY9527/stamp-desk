@@ -12,9 +12,31 @@
  */
 
 import type { PageRule, KeywordAnchorRule } from '../core/pageRules'
+import type { DynamicStampSpec } from '../core/dynamicStamp'
+import type { PdfPageOp } from '../core/pageOrder'
+import type { AuditRecord, AuditSource, AuditQueryFilter } from '../core/auditExport'
+import type { WatchConflictStrategy } from '../core/watchRules'
 
 // 重导出智能定位规则类型，方便各进程从 types 统一引用
 export type { PageRule, KeywordAnchorRule, KeywordMatchMode } from '../core/pageRules'
+// 【FEAT-18/20/22/23/26/27】重导出核心层契约，保证主进程 / 渲染进程 / 单测使用同一份定义
+export type {
+  DynamicStampSpec,
+  DynamicDateSpec,
+  DynamicSerialSpec,
+  DynamicTextSpec,
+  DynamicQrSpec,
+} from '../core/dynamicStamp'
+export type { AlignMode, DistributeAxis } from '../core/alignMath'
+export type { DynamicRenderContext } from '../core/qrTemplate'
+export type { BatchRoutingRule, RoutingMatchType } from '../core/batchRouter'
+export type { PdfSignatureEntry, PdfVerifyReport, VerifyOverallStatus } from '../core/verifyStatus'
+export type { PdfPageOp } from '../core/pageOrder'
+export type { AuditRecord, AuditSource, AuditQueryFilter } from '../core/auditExport'
+export type { WatchConflictStrategy } from '../core/watchRules'
+
+/** 【FEAT-25】印章混合模式：normal=常规覆盖 | multiply=正片叠底（红章透黑字） */
+export type StampBlendMode = 'normal' | 'multiply'
 
 /** 印章位置信息（全部为归一化坐标，值域 0-1） */
 export interface StampPosition {
@@ -32,6 +54,10 @@ export interface StampPosition {
   pageIndex: number
   /** 透明度 (0-1)，默认 1；预览与导出共用 */
   opacity?: number
+  /** 【FEAT-25】混合模式，默认 'normal'（向后兼容旧模板） */
+  blendMode?: StampBlendMode
+  /** 【FEAT-25】是否锁定（锁定后画布禁止拖拽/缩放/旋转/删除） */
+  locked?: boolean
   /** 可选的唯一标识（兼容旧模板） */
   id?: string
 }
@@ -58,6 +84,10 @@ export interface StampConfig {
   defaultWidthMm?: number
   /** 【FEAT-07】创建时间戳 */
   createdAt?: number
+  /** 【FEAT-18】动态章元数据（日期章 / 编号章）；无此字段视为普通静态图片章 */
+  dynamicSpec?: DynamicStampSpec
+  /** 【FEAT-18】最近一次渲染时间戳（主进程无 Canvas 时使用该缓存图） */
+  renderedAt?: number
 }
 
 /** PDF 文件信息 */
@@ -124,6 +154,8 @@ export interface CrossPageStampConfig {
   opacity?: number
   /** 【FEAT-01】页码范围模式（无则用 startPage/endPage 或 all） */
   pageRangeMode?: 'all' | 'skipFirst' | 'skipFirstAndLast' | 'custom'
+  /** 【FEAT-25】混合模式（默认 normal） */
+  blendMode?: StampBlendMode
 }
 
 /** 骑缝章跨进程输入（直接使用图片内容，避免渲染进程查表）【BUG-01】 */
@@ -140,6 +172,8 @@ export interface CrossPageStampInput {
   startPage?: number
   /** 【FEAT-01】自定义结束页（0 基，闭区间） */
   endPage?: number
+  /** 【FEAT-25】混合模式（默认 normal） */
+  blendMode?: StampBlendMode
 }
 
 /** 单枚印章的跨进程输入 */
@@ -244,6 +278,60 @@ export enum IpcChannels {
   OPEN_LOGS = 'open-logs',
   /** 【FEAT-16】读取应用日志文件目录路径 */
   GET_LOG_DIR = 'get-log-dir',
+  /** 【FEAT-17】批量任务写盘（渲染进程主导扁平化流水线时按输出策略落盘） */
+  WRITE_BATCH_OUTPUT = 'write-batch-output',
+  /** 【FEAT-20】对当前 PDF 执行删页 / 旋转 / 调序，返回新字节流 */
+  MANIPULATE_PDF_PAGES = 'manipulate-pdf-pages',
+  /** 【FEAT-20】按序合并多个 PDF 文件 */
+  MERGE_PDF_FILES = 'merge-pdf-files',
+  /** 【FEAT-21】选择图片文件（多选） */
+  SELECT_IMAGES = 'select-images',
+  /** 【FEAT-21】把图片数组转为单份 PDF */
+  IMAGES_TO_PDF = 'images-to-pdf',
+  /** 【FEAT-22】列出全部热文件夹规则 */
+  LIST_WATCH_RULES = 'list-watch-rules',
+  /** 【FEAT-22】新增 / 更新单条热文件夹规则 */
+  SAVE_WATCH_RULE = 'save-watch-rule',
+  /** 【FEAT-22】删除热文件夹规则 */
+  DELETE_WATCH_RULE = 'delete-watch-rule',
+  /** 【FEAT-22】单条规则启停 */
+  TOGGLE_WATCH_RULE = 'toggle-watch-rule',
+  /** 【FEAT-22】读取托盘常驻设置 */
+  GET_TRAY_SETTING = 'get-tray-setting',
+  /** 【FEAT-22】保存托盘常驻设置 */
+  SET_TRAY_SETTING = 'set-tray-setting',
+  /** 【FEAT-23】追加一条签章台账记录 */
+  APPEND_AUDIT_RECORD = 'append-audit-record',
+  /** 【FEAT-23】按条件查询台账记录 */
+  QUERY_AUDIT_RECORDS = 'query-audit-records',
+  /** 【FEAT-23】导出台账 CSV */
+  EXPORT_AUDIT_CSV = 'export-audit-csv',
+  /** 【FEAT-23】清空台账记录 */
+  CLEAR_AUDIT_RECORDS = 'clear-audit-records',
+  /** 【FEAT-27】计算文件或字节流 SHA-256（供二维码章 {sha256_16} 溯源使用） */
+  HASH_PDF_BYTES = 'hash-pdf-bytes',
+  /** 【FEAT-28】读取 / 保存批量文件名自动路由规则 */
+  LIST_ROUTING_RULES = 'list-routing-rules',
+  SAVE_ROUTING_RULES = 'save-routing-rules',
+  /** 【FEAT-30】提取指定页为新 PDF / 按拆分计划批量拆分到目录 */
+  EXTRACT_PDF_PAGES = 'extract-pdf-pages',
+  SPLIT_PDF_TO_DIR = 'split-pdf-to-dir',
+  /** 【FEAT-31】内置自签名 P12 证书生成 */
+  GENERATE_SELF_SIGNED_CERT = 'generate-self-signed-cert',
+  /** 【FEAT-32】核验 PDF 数字签名与本地台账 */
+  VERIFY_PDF_SIGNATURE = 'verify-pdf-signature',
+  /** 【FEAT-33】最近打开文档 */
+  LIST_RECENT_FILES = 'list-recent-files',
+  ADD_RECENT_FILE = 'add-recent-file',
+  CLEAR_RECENT_FILES = 'clear-recent-files',
+  /** 【FEAT-33】工作区草稿自动恢复 */
+  LOAD_DRAFT = 'load-draft',
+  SAVE_DRAFT = 'save-draft',
+  CLEAR_DRAFT = 'clear-draft',
+  /** 【FEAT-33】检查更新 / 打开外部链接 / 外部文件关联打开推送 */
+  CHECK_UPDATE = 'check-update',
+  OPEN_EXTERNAL_URL = 'open-external-url',
+  OPEN_EXTERNAL_PDF = 'open-external-pdf',
 }
 
 /** 轻量 PDF 元数据【BUG-09】 */
@@ -270,10 +358,15 @@ export interface ElectronAPI {
   stampPdf: (params: StampPdfParams) => Promise<Uint8Array>
   /** 保存文件到指定路径 */
   saveFile: (data: Uint8Array, defaultName: string) => Promise<string | null>
-  /** 批量处理 PDF（FEAT-08/09：可带输出策略与并发度） */
+  /** 批量处理 PDF（FEAT-08/09：可带输出策略与并发度；FEAT-17：可带安全导出选项） */
   batchProcess: (
     tasks: BatchTaskParams[],
-    options?: { outputOptions?: BatchOutputOptions; concurrency?: number }
+    options?: {
+      outputOptions?: BatchOutputOptions
+      concurrency?: number
+      /** 【FEAT-17】扁平化 / 数字签名（扁平化需由渲染进程主导，此项仅签名生效） */
+      security?: BatchSecurityOptions
+    }
   ) => Promise<BatchResult[]>
   /** 在文件管理器中显示文件 */
   showItemInFolder: (filePath: string) => Promise<void>
@@ -309,8 +402,8 @@ export interface ElectronAPI {
   startWatch: (config: WatchConfig) => Promise<void>
   /** 【FEAT-10】停止热文件夹监控 */
   stopWatch: () => Promise<void>
-  /** 【FEAT-10】查询监控状态 */
-  getWatchStatus: () => Promise<WatchStatus>
+  /** 【FEAT-10/22】查询监控状态（多规则汇总） */
+  getWatchStatus: () => Promise<WatchStatusSummary>
   /** 【FEAT-10】监听监控日志，返回取消订阅函数 */
   onWatchLog: (callback: (entry: WatchLogEntry) => void) => () => void
   /** 【FEAT-12】把逐页栅格化图片合成为扁平化 PDF（文字与印章合并为单层图像） */
@@ -325,6 +418,68 @@ export interface ElectronAPI {
   openLogs: () => Promise<string>
   /** 【FEAT-16】获取应用日志文件目录路径 */
   getLogDir: () => Promise<string>
+  /** 【FEAT-17】渲染进程主导流水线时把最终字节按输出策略写盘（含冲突处理） */
+  writeBatchOutput: (params: WriteBatchOutputParams) => Promise<WriteBatchOutputResult>
+  /** 【FEAT-20】对已有 PDF 字节执行删页 / 旋转 / 调序，返回新字节流 */
+  manipulatePdfPages: (pdfBytes: Uint8Array, ops: PdfPageOp[]) => Promise<Uint8Array>
+  /** 【FEAT-20】按序合并多个 PDF 文件（可附带内存中的当前文档字节置于最前） */
+  mergePdfFiles: (filePaths: string[], baseBytes?: Uint8Array) => Promise<PdfBytesResult>
+  /** 【FEAT-21】选择图片文件（多选） */
+  selectImages: () => Promise<string[] | null>
+  /** 【FEAT-21】把图片数组转为单份 PDF */
+  imagesToPdf: (filePaths: string[], mode?: ImageToPdfMode) => Promise<PdfBytesResult>
+  /** 【FEAT-22】列出全部热文件夹规则 */
+  listWatchRules: () => Promise<WatchRule[]>
+  /** 【FEAT-22】新增 / 更新单条规则，返回最新规则列表 */
+  saveWatchRule: (rule: WatchRule) => Promise<WatchRule[]>
+  /** 【FEAT-22】删除规则，返回最新规则列表 */
+  deleteWatchRule: (ruleId: string) => Promise<WatchRule[]>
+  /** 【FEAT-22】单条规则启停，返回最新规则列表 */
+  toggleWatchRule: (ruleId: string, enabled: boolean) => Promise<WatchRule[]>
+  /** 【FEAT-22】读取托盘常驻偏好 */
+  getTraySetting: () => Promise<AppPrefs>
+  /** 【FEAT-22】保存托盘常驻偏好 */
+  setTraySetting: (prefs: Partial<AppPrefs>) => Promise<AppPrefs>
+  /** 【FEAT-23】追加一条台账记录 */
+  appendAuditRecord: (record: AuditRecordInput) => Promise<boolean>
+  /** 【FEAT-23】按条件查询台账（默认返回最新 2000 条） */
+  queryAuditRecords: (filter?: AuditQueryFilter) => Promise<AuditRecord[]>
+  /** 【FEAT-23】导出选中台账为 CSV（UTF-8 BOM），返回保存路径 */
+  exportAuditCsv: (records: AuditRecord[], defaultName: string) => Promise<string | null>
+  /** 【FEAT-23】清空台账记录 */
+  clearAuditRecords: () => Promise<boolean>
+  /** 【FEAT-27】计算文件或内存字节的 SHA-256 摘要 */
+  hashPdfBytes: (input: { filePath?: string; bytes?: Uint8Array }) => Promise<string>
+  /** 【FEAT-28】读取批量文件名自动路由规则 */
+  listRoutingRules: () => Promise<import('../core/batchRouter').BatchRoutingRule[]>
+  /** 【FEAT-28】保存批量文件名自动路由规则 */
+  saveRoutingRules: (rules: import('../core/batchRouter').BatchRoutingRule[]) => Promise<boolean>
+  /** 【FEAT-30】提取指定页（0-based）为新 PDF 字节流 */
+  extractPdfPages: (pdfBytes: Uint8Array, pageIndices: number[]) => Promise<PdfBytesResult>
+  /** 【FEAT-30】按页码分组拆分当前 PDF 到目标目录，返回输出路径列表 */
+  splitPdfToDir: (
+    pdfBytes: Uint8Array,
+    chunks: number[][],
+    outputDir: string,
+    baseName: string
+  ) => Promise<string[]>
+  /** 【FEAT-31】生成自签名 P12 证书并弹出保存对话框，返回保存路径 */
+  generateSelfSignedCert: (params: GenerateCertParams) => Promise<string | null>
+  /** 【FEAT-32】一键核验 PDF 数字签名与本地签章台账 */
+  verifyPdfSignature: (filePath: string) => Promise<import('../core/verifyStatus').PdfVerifyReport>
+  /** 【FEAT-33】最近打开文档 */
+  listRecentFiles: () => Promise<RecentFileItem[]>
+  addRecentFile: (item: Omit<RecentFileItem, 'openedAt'>) => Promise<RecentFileItem[]>
+  clearRecentFiles: () => Promise<boolean>
+  /** 【FEAT-33】工作区草稿自动恢复 */
+  loadDraft: () => Promise<WorkspaceDraft | null>
+  saveDraft: (draft: WorkspaceDraft) => Promise<boolean>
+  clearDraft: () => Promise<boolean>
+  /** 【FEAT-33】检查更新与外部链接 */
+  checkUpdate: () => Promise<UpdateCheckResult>
+  openExternalUrl: (url: string) => Promise<void>
+  /** 【FEAT-33】监听系统文件关联/命令行打开的 PDF 路径 */
+  onOpenExternalPdf: (callback: (filePath: string) => void) => () => void
 }
 
 /** 【FEAT-07】印章库+模板备份包结构 */
@@ -345,6 +500,55 @@ export interface BatchOutputOptions {
   conflictStrategy: 'rename' | 'overwrite' | 'skip'
 }
 
+/**
+ * 【FEAT-17】批量增强导出选项（扁平化 + P12 数字签名）
+ * 【FEAT-24】向后兼容方案说明：仅内存使用、不落盘
+ */
+export interface BatchSecurityOptions {
+  /** 是否启用防篡改扁平化 */
+  flatten?: boolean
+  /** 扁平化 DPI（默认 200） */
+  flattenDpi?: 150 | 200 | 300
+  /** 是否启用 P12 数字签名（仅在证书已验证通过后生效） */
+  signEnabled?: boolean
+  /** P12/PFX 证书路径 */
+  certPath?: string
+  /** 证书密码（仅内存会话使用，禁止落盘） */
+  certPassword?: string
+}
+
+/** 【FEAT-17】批量写盘参数（渲染进程主导扁平化流水线时使用） */
+export interface WriteBatchOutputParams {
+  /** 最终 PDF 字节流 */
+  bytes: Uint8Array
+  /** 源 PDF 路径（用于文件名模板 {name} 与目录兜底） */
+  sourcePath: string
+  /** 输出策略 */
+  outputOptions?: BatchOutputOptions
+  /** 任务序号（用于 {index}） */
+  index?: number
+}
+
+/** 【FEAT-17】批量写盘结果 */
+export interface WriteBatchOutputResult {
+  /** 最终落盘路径；skip 冲突策略下为 null */
+  outputPath: string | null
+  /** 是否因冲突策略被跳过 */
+  skipped: boolean
+}
+
+/** 【FEAT-20/21】PDF 字节流结果 */
+export interface PdfBytesResult {
+  bytes: Uint8Array
+  pageCount: number
+}
+
+/** 【FEAT-21】图片转 PDF 排版模式 */
+export type ImageToPdfMode = 'a4-fit' | 'image-size'
+
+/** 【FEAT-23】台账写入输入（id 可由主进程补全） */
+export type AuditRecordInput = Omit<AuditRecord, 'id'> & { id?: string }
+
 /** 【FEAT-10】热文件夹配置 */
 export interface WatchConfig {
   /** 监控目录 */
@@ -355,6 +559,77 @@ export interface WatchConfig {
   templateId: string
   /** 处理后是否把原文件移入 processed/ 子目录 */
   moveToProcessed?: boolean
+}
+
+/**
+ * 【FEAT-22】单条热文件夹规则（向后兼容旧版单 WatchConfig）
+ * 旧配置 watch-config.json 启动时自动迁移为 1 条默认规则。
+ */
+export interface WatchRule extends WatchConfig {
+  /** 规则唯一 ID */
+  id: string
+  /** 规则名称，如 "合同章自动投递" */
+  name: string
+  /** 是否启用 */
+  enabled: boolean
+  /** 可选：文件名输出模板（默认 "{name}_盖章"） */
+  namePattern?: string
+  /** 可选：冲突策略（默认 "rename"） */
+  conflictStrategy?: WatchConflictStrategy
+  /** 【FEAT-29】文件名包含过滤（通配符，逗号分隔） */
+  includePattern?: string
+  /** 【FEAT-29】文件名排除过滤（通配符，逗号分隔） */
+  excludePattern?: string
+  /** 【FEAT-29】是否监控子目录 */
+  recursive?: boolean
+  /** 【FEAT-29】是否启用防篡改扁平化 */
+  flatten?: boolean
+  /** 【FEAT-29】扁平化 DPI（默认 200） */
+  flattenDpi?: 150 | 200 | 300
+  /** 【FEAT-29】失败时移入 failed/ 隔离目录（默认 true） */
+  moveFailedToDir?: boolean
+  /** 【FEAT-29】桌面系统通知（默认 true） */
+  notify?: boolean
+}
+
+/** 【FEAT-22/33】应用偏好（托盘常驻 + 开机自启） */
+export interface AppPrefs {
+  /** 关闭窗口时最小化到系统托盘 */
+  minimizeToTray: boolean
+  /** 是否已询问过托盘常驻（避免反复弹窗） */
+  trayPrompted?: boolean
+  /** 【FEAT-33】开机自动启动（静默缩到托盘） */
+  openAtLogin?: boolean
+}
+
+/** 【FEAT-33】最近打开的 PDF 文档 */
+export interface RecentFileItem {
+  filePath: string
+  fileName: string
+  pageCount: number
+  fileSize: number
+  openedAt: number
+}
+
+/** 【FEAT-33】工作区未导出草稿快照 */
+export interface WorkspaceDraft {
+  pdfFilePath: string
+  pdfFileName: string
+  pageStamps: Record<number, PageStamp[]>
+  crossPageStamps: CrossPageStampConfig[]
+  watermark: WatermarkConfig
+  savedAt: number
+}
+
+/** 【FEAT-33】检查更新结果 */
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion?: string
+  hasUpdate: boolean
+  releaseUrl?: string
+  releaseNotes?: string
+  publishedAt?: string
+  error?: string
 }
 
 /** 【FEAT-10】监控状态 */
@@ -369,6 +644,17 @@ export interface WatchLogEntry {
   fileName: string
   status: 'success' | 'failed'
   message: string
+  /** 【FEAT-22】来源规则 ID */
+  ruleId?: string
+  /** 【FEAT-22】来源规则名称 */
+  ruleName?: string
+}
+
+/** 【FEAT-22】监控状态（兼容旧版：config 为第一条启用规则） */
+export interface WatchStatusSummary {
+  running: boolean
+  runningCount: number
+  rules: WatchRule[]
 }
 
 /** 【FEAT-12】扁平化单页：栅格化后的图片数据 + 原始页面物理尺寸（pt） */
@@ -383,10 +669,12 @@ export interface FlattenPage {
   heightPt: number
 }
 
-/** 【FEAT-12】扁平化选项 */
+/** 【FEAT-12/30】扁平化选项 */
 export interface FlattenOptions {
   /** 目标 DPI：150 标准 / 200 高清 / 300 打印级 */
   dpi?: 150 | 200 | 300
+  /** 【FEAT-30】JPEG 压缩质量（0.5 ~ 0.95，默认 0.85） */
+  jpegQuality?: number
 }
 
 /** 【FEAT-13】斜向平铺文字水印配置（中文先 Canvas 转 PNG 再嵌入） */
@@ -433,6 +721,24 @@ export interface SignPdfParams {
   password: string
 }
 
+/** 【FEAT-31】自签名 P12 证书生成参数 */
+export interface GenerateCertParams {
+  /** 姓名 / 企业名称 (CN) */
+  commonName: string
+  /** 组织名称 (O) */
+  organization?: string
+  /** 部门 (OU) */
+  organizationalUnit?: string
+  /** 国家代码（默认 CN） */
+  country?: string
+  /** 有效期年数（1~10，默认 3） */
+  validYears: number
+  /** 密钥长度（默认 2048） */
+  keySize?: 2048 | 4096
+  /** P12 保护密码（仅用于加密文件，不落盘） */
+  password: string
+}
+
 /** 写入印章的参数 */
 export interface StampPdfParams {
   /** PDF 文件路径 */
@@ -443,6 +749,11 @@ export interface StampPdfParams {
   crossPageStamps?: CrossPageStampInput[]
   /** 【FEAT-13】平铺文字水印（可选，兼容旧调用） */
   watermark?: WatermarkConfig
+  /**
+   * 【FEAT-20】优先使用的 PDF 字节流（页面已被删改/合并时传内存态数据）
+   * 传了 pdfBytes 时主进程不再读取 filePath，避免写临时文件。
+   */
+  pdfBytes?: Uint8Array
 }
 
 /** 批量处理任务参数 */
@@ -481,6 +792,10 @@ export interface BatchResult {
   skipped?: boolean
   /** 【FEAT-09】任务被用户取消 */
   cancelled?: boolean
+  /** 【FEAT-17】是否已应用扁平化 */
+  flattened?: boolean
+  /** 【FEAT-17】是否已附加数字签名 */
+  signed?: boolean
 }
 
 /** 批量处理进度 */

@@ -4,17 +4,19 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
-import { FileText } from 'lucide-react'
+import { FileText, Clock, RotateCcw, Trash2, X } from 'lucide-react'
 import { useStampStore } from './stores/useStampStore'
 import { Toolbar } from './components/Toolbar'
 import { PdfPreview } from './components/PdfPreview'
 import { StampPanel } from './components/StampPanel'
 import { BatchPanel } from './components/BatchPanel'
 import { ToastContainer, toast } from './components/Toast'
-import { ConfirmDialogContainer } from './components/ConfirmDialog'
+import { ConfirmDialogContainer, confirmDialog } from './components/ConfirmDialog'
 import { PropertyBar } from './components/PropertyBar'
 import { PageThumbnails } from './components/PageThumbnails'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
+import { openImagesAsPdf } from './utils/pageOps'
+import type { RecentFileItem, WorkspaceDraft } from '@shared/index'
 
 /**
  * 应用主组件
@@ -23,9 +25,15 @@ import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
 export default function App() {
   const pdfFile = useStampStore((s) => s.pdfFile)
   const stampConfigs = useStampStore((s) => s.stampConfigs)
+  const pageStamps = useStampStore((s) => s.pageStamps)
+  const crossPageStamps = useStampStore((s) => s.crossPageStamps)
+  const watermark = useStampStore((s) => s.watermark)
   // BUG-05：用 ref 区分「初始化尚未加载」与「用户确实删空了印章库」
   const stampsLoadedRef = useRef(false)
   const [isDragging, setIsDragging] = useState(false)
+  // 【FEAT-33】最近打开列表 & 未导出草稿恢复提示
+  const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([])
+  const [pendingDraft, setPendingDraft] = useState<WorkspaceDraft | null>(null)
 
   // 【FEAT-04】全局快捷键（撤销/重做/复制粘贴/删除/方向键微调）
   useKeyboardShortcuts()
@@ -43,8 +51,38 @@ export default function App() {
       // BUG-05：即使返回空数组也要标记已加载，且同步到 store
       stampsLoadedRef.current = true
       useStampStore.getState().setStampConfigs(stamps || [])
+      // 【FEAT-18】把动态日期章重绘为当天日期（主进程热文件夹复用该缓存图）
+      useStampStore.getState().refreshDynamicStampImages()
     })
+    // 【FEAT-33】加载最近打开列表与上次未导出草稿
+    window.electronAPI.listRecentFiles().then((list) => setRecentFiles(list || []))
+    window.electronAPI.loadDraft().then((draft) => {
+      if (draft) setPendingDraft(draft)
+    })
+    // 【FEAT-33】监听系统文件关联 / 命令行打开的 PDF
+    const unsubOpen = window.electronAPI.onOpenExternalPdf((filePath) => {
+      void openPdfFile(filePath)
+    })
+    return unsubOpen
   }, [])
+
+  // 【FEAT-33】未导出布局变更防抖 2 秒自动保存草稿（防误关/崩溃）
+  useEffect(() => {
+    if (!pdfFile || pdfFile.filePath.startsWith('virtual:')) return
+    const totalPlaced = Object.values(pageStamps).reduce((acc, l) => acc + l.length, 0)
+    if (totalPlaced === 0 && crossPageStamps.length === 0 && !watermark.enabled) return
+    const timer = setTimeout(() => {
+      void window.electronAPI.saveDraft({
+        pdfFilePath: pdfFile.filePath,
+        pdfFileName: pdfFile.fileName,
+        pageStamps,
+        crossPageStamps,
+        watermark,
+        savedAt: Date.now(),
+      })
+    }, 2000)
+    return () => clearTimeout(timer)
+  }, [pdfFile, pageStamps, crossPageStamps, watermark])
 
   // 印章库变化时自动保存：仅在初始化加载完成后写入，避免空库被旧值覆盖
   useEffect(() => {
@@ -53,24 +91,48 @@ export default function App() {
     }
   }, [stampConfigs])
 
-  /** BUG-12：统一的 PDF 打开逻辑，使用主进程返回的真实 fileSize */
+  /** BUG-12：统一的 PDF 打开逻辑，使用主进程返回的真实 fileSize；同步记录最近打开 */
   const openPdfFile = async (filePath: string, fileName?: string) => {
     try {
       const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(filePath)
+      const resolvedName = fileName || filePath.split(/[/\\]/).pop() || 'document.pdf'
       useStampStore.getState().setPdfBuffer(buffer)
       useStampStore.getState().setPdfFile({
         filePath,
-        fileName: fileName || filePath.split(/[/\\]/).pop() || 'document.pdf',
+        fileName: resolvedName,
         pageCount,
         fileSize, // BUG-12：使用真实字节数而非硬编码 0
       })
+      const updated = await window.electronAPI.addRecentFile({
+        filePath,
+        fileName: resolvedName,
+        pageCount,
+        fileSize,
+      })
+      setRecentFiles(updated)
     } catch (err) {
       console.error('读取PDF失败:', err)
       toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
   }
 
-  /** BUG-12：拖拽替换已打开的 PDF —— 处理函数提升到主容器 */
+  /** 【FEAT-33】一键恢复上次未导出的工作区草稿 */
+  const handleRestoreDraft = async () => {
+    if (!pendingDraft) return
+    const draft = pendingDraft
+    setPendingDraft(null)
+    await openPdfFile(draft.pdfFilePath, draft.pdfFileName)
+    useStampStore.setState({
+      pageStamps: draft.pageStamps || {},
+      crossPageStamps: draft.crossPageStamps || [],
+      watermark: draft.watermark || useStampStore.getState().watermark,
+    })
+    toast.success(`已恢复草稿：${draft.pdfFileName}`)
+  }
+
+  /** BUG-12：拖拽替换已打开的 PDF —— 处理函数提升到主容器
+   *  【FEAT-21】拖入的全部是图片时，确认排版模式后自动转 PDF 载入
+   */
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault()
     setIsDragging(false)
@@ -81,6 +143,28 @@ export default function App() {
       const filePath = window.electronAPI.getPathForFile(pdfFileEntry)
       if (filePath) {
         await openPdfFile(filePath, pdfFileEntry.name)
+      }
+      return
+    }
+
+    // 【FEAT-21】全为图片 → 询问 A4 适配 或 原始尺寸
+    const imagePattern = /\.(png|jpe?g|webp|bmp)$/i
+    if (files.length > 0 && files.every((f) => imagePattern.test(f.name))) {
+      const paths = files
+        .map((f) => window.electronAPI.getPathForFile(f))
+        .filter((p): p is string => !!p)
+      if (paths.length === 0) return
+      const useA4 = await confirmDialog({
+        title: '图片转 PDF',
+        message: `检测到 ${paths.length} 张图片。选择「A4 适配」会自动排版到标准 A4 页面（推荐打印）；选择「原始尺寸」则按图片像素尺寸建立页面。`,
+        confirmText: 'A4 适配',
+        cancelText: '原始尺寸',
+      })
+      try {
+        await openImagesAsPdf(paths, useA4 ? 'a4-fit' : 'image-size')
+        toast.success(`已把 ${paths.length} 张图片转为 PDF，可直接盖章`)
+      } catch (err) {
+        toast.error('图片转 PDF 失败：' + (err instanceof Error ? err.message : '未知错误'))
       }
     }
   }
@@ -106,6 +190,36 @@ export default function App() {
       {/* 顶部工具栏 */}
       <Toolbar />
 
+      {/* 【FEAT-33】未导出草稿自动恢复提示横幅 */}
+      {pendingDraft && !pdfFile && (
+        <div className="px-4 py-2 bg-amber-50 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-800 flex items-center justify-between text-xs">
+          <span className="text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+            <RotateCcw size={13} />
+            检测到上次未导出的盖章草稿：<strong>{pendingDraft.pdfFileName}</strong>（
+            {Object.values(pendingDraft.pageStamps || {}).reduce((a, b) => a + b.length, 0)} 枚印章，保存于{' '}
+            {new Date(pendingDraft.savedAt).toLocaleString()}）
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => void handleRestoreDraft()}
+              className="px-2.5 py-1 rounded bg-amber-600 text-white hover:bg-amber-700"
+            >
+              立即恢复
+            </button>
+            <button
+              onClick={() => {
+                setPendingDraft(null)
+                void window.electronAPI.clearDraft()
+              }}
+              className="p-1 text-amber-700 dark:text-amber-400 hover:bg-amber-100 rounded"
+              title="忽略并清除草稿"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 主内容区域 */}
       <div className="flex-1 flex overflow-hidden">
         {/* 左侧: PDF预览区（【FEAT-11】含缩略图侧栏） */}
@@ -123,7 +237,14 @@ export default function App() {
               </div>
             </>
           ) : (
-            <EmptyState onOpen={openPdfFile} />
+            <EmptyState
+              onOpen={openPdfFile}
+              recentFiles={recentFiles}
+              onClearRecent={async () => {
+                await window.electronAPI.clearRecentFiles()
+                setRecentFiles([])
+              }}
+            />
           )}
         </div>
 
@@ -140,7 +261,7 @@ export default function App() {
       {isDragging && (
         <div className="absolute inset-0 z-50 pointer-events-none flex items-center justify-center bg-blue-500/10 border-4 border-dashed border-blue-500">
           <div className="bg-white/90 dark:bg-card/90 px-6 py-3 rounded-xl text-blue-600 font-semibold shadow-lg">
-            松开以打开 / 替换 PDF
+            松开以打开 / 替换 PDF（或拖入图片转 PDF）
           </div>
         </div>
       )}
@@ -155,7 +276,15 @@ export default function App() {
 /**
  * 空状态组件 - 未加载PDF时显示
  */
-function EmptyState({ onOpen }: { onOpen: (filePath: string, fileName?: string) => Promise<void> }) {
+function EmptyState({
+  onOpen,
+  recentFiles,
+  onClearRecent,
+}: {
+  onOpen: (filePath: string, fileName?: string) => Promise<void>
+  recentFiles: RecentFileItem[]
+  onClearRecent: () => Promise<void>
+}) {
   const handleClick = async () => {
     const filePaths = await window.electronAPI.selectPdf()
     if (filePaths && filePaths.length > 0) {
@@ -164,22 +293,56 @@ function EmptyState({ onOpen }: { onOpen: (filePath: string, fileName?: string) 
   }
 
   return (
-    <div className="flex-1 flex items-center justify-center">
+    <div className="flex-1 flex flex-col items-center justify-center p-6 gap-6 overflow-auto">
       <div
-        className="text-center p-12 border-2 border-dashed border-gray-300 rounded-2xl cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 transition-all max-w-md"
+        className="text-center p-10 border-2 border-dashed border-gray-300 dark:border-border rounded-2xl cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 dark:hover:bg-blue-950/20 transition-all max-w-md w-full"
         onClick={handleClick}
       >
-        <div className="mb-4 flex justify-center"><FileText size={72} strokeWidth={1.2} className="text-blue-400" /></div>
-        <h2 className="text-xl font-semibold text-gray-700 mb-2">
-          拖拽PDF文件到此处
+        <div className="mb-4 flex justify-center"><FileText size={64} strokeWidth={1.2} className="text-blue-400" /></div>
+        <h2 className="text-xl font-semibold text-gray-700 dark:text-foreground mb-2">
+          拖拽PDF或图片到此处
         </h2>
-        <p className="text-gray-500 mb-4">
+        <p className="text-gray-500 dark:text-muted-foreground mb-4 text-sm">
           或点击选择PDF文件开始盖章
         </p>
         <div className="inline-flex items-center gap-2 px-4 py-2 bg-blue-500 text-white rounded-lg text-sm font-medium">
           选择PDF文件
         </div>
       </div>
+
+      {/* 【FEAT-33】最近打开文档列表 */}
+      {recentFiles.length > 0 && (
+        <div className="w-full max-w-md bg-white dark:bg-card border border-gray-200 dark:border-border rounded-xl p-3 shadow-sm">
+          <div className="flex items-center justify-between mb-2 px-1">
+            <span className="text-xs font-medium text-gray-600 dark:text-muted-foreground flex items-center gap-1">
+              <Clock size={13} /> 最近打开
+            </span>
+            <button
+              onClick={() => void onClearRecent()}
+              className="text-[11px] text-gray-400 hover:text-red-500 flex items-center gap-0.5"
+            >
+              <Trash2 size={11} /> 清空
+            </button>
+          </div>
+          <div className="space-y-1 max-h-44 overflow-auto">
+            {recentFiles.map((item) => (
+              <button
+                key={item.filePath}
+                onClick={() => void onOpen(item.filePath, item.fileName)}
+                className="w-full text-left px-2 py-1.5 rounded hover:bg-gray-50 dark:hover:bg-secondary flex items-center justify-between gap-2 text-xs transition-colors"
+                title={item.filePath}
+              >
+                <span className="truncate font-medium text-gray-700 dark:text-foreground">
+                  {item.fileName}
+                </span>
+                <span className="text-[11px] text-gray-400 shrink-0">
+                  {item.pageCount} 页
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

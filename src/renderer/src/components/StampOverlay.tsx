@@ -12,7 +12,7 @@
 import { useState, useRef } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { Rnd } from 'react-rnd'
-import { RotateCw, X } from 'lucide-react'
+import { RotateCw, X, Lock } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
@@ -32,6 +32,8 @@ interface StampOverlayProps {
   pageIndex: number
   /** 对齐吸附参考线回调（由 PdfPreview 在画布层绘制） */
   onSnapLinesChange?: (lines: SnapLine[]) => void
+  /** 【FEAT-26】双击自由文字章时的二次编辑回调 */
+  onEditTextStamp?: (stampConfig: StampConfig) => void
 }
 
 export function StampOverlay({
@@ -41,14 +43,18 @@ export function StampOverlay({
   canvasHeight,
   pageIndex,
   onSnapLinesChange,
+  onEditTextStamp,
 }: StampOverlayProps) {
   const updateStampPosition = useStampStore((s) => s.updateStampPosition)
   const removePageStamp = useStampStore((s) => s.removePageStamp)
   const selectPlacedStamp = useStampStore((s) => s.selectPlacedStamp)
-  const selectedPlacedStampId = useStampStore((s) => s.selectedPlacedStampId)
+  const toggleSelectPlacedStamp = useStampStore((s) => s.toggleSelectPlacedStamp)
+  const selectedPlacedStampIds = useStampStore((s) => s.selectedPlacedStampIds)
   const pageStamps = useStampStore((s) => s.pageStamps)
 
-  const selected = selectedPlacedStampId === stamp.id
+  const selected = selectedPlacedStampIds.includes(stamp.id)
+  const isLocked = !!stamp.position.locked
+  const isMultiply = stamp.position.blendMode === 'multiply'
 
   // 拖动旋转手柄时的临时角度，仅在 mouseup 时写入一次历史栈
   const [previewRotation, setPreviewRotation] = useState<number | null>(null)
@@ -120,8 +126,16 @@ export function StampOverlay({
       minWidth={30}
       minHeight={30}
       bounds="parent"
+      disableDragging={isLocked}
+      enableResizing={!isLocked}
       dragHandleClassName="stamp-drag-handle"
-      onMouseDown={() => selectPlacedStamp(stamp.id)}
+      onMouseDown={(e: MouseEvent) => {
+        if (e.shiftKey) {
+          toggleSelectPlacedStamp(stamp.id)
+        } else if (!selected || selectedPlacedStampIds.length <= 1) {
+          selectPlacedStamp(stamp.id)
+        }
+      }}
       onClick={(e: ReactMouseEvent) => e.stopPropagation()}
       onDrag={(_e, d) => {
         // 【FEAT-04】拖拽中实时计算吸附参考线
@@ -168,11 +182,17 @@ export function StampOverlay({
     >
       <div
         className="w-full h-full relative group"
-        title={stampConfig.name}
+        title={isLocked ? `${stampConfig.name}（已锁定）` : stampConfig.name}
         onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+        onDoubleClick={(e: ReactMouseEvent) => {
+          e.stopPropagation()
+          if (stampConfig.dynamicSpec?.kind === 'text' && onEditTextStamp) {
+            onEditTextStamp(stampConfig)
+          }
+        }}
       >
         {/* 印章图片（拖拽区域）：使用真实 MIME 类型，object-fill 确保与导出尺寸一致（BUG-03/07） */}
-        <div className="stamp-drag-handle w-full h-full cursor-move">
+        <div className={`stamp-drag-handle w-full h-full ${isLocked ? 'cursor-default' : 'cursor-move'}`}>
           <img
             src={toImageDataUrl(stampConfig.imageBase64, stampConfig.mimeType)}
             alt={stampConfig.name}
@@ -181,13 +201,25 @@ export function StampOverlay({
               transform: `rotate(${displayRotation}deg)`,
               // BUG-11：使用印章自身透明度，默认 1
               opacity: stamp.position.opacity ?? 1,
+              // 【FEAT-25】正片叠底真实印泥融合（红章透黑字）
+              mixBlendMode: isMultiply ? 'multiply' : 'normal',
             }}
             draggable={false}
           />
         </div>
 
-        {/* 【FEAT-04】自由旋转手柄：位于印章正上方 */}
-        {selected && (
+        {/* 【FEAT-25】锁定标识角标 */}
+        {isLocked && (
+          <div
+            className="absolute top-0.5 left-0.5 w-5 h-5 bg-amber-500/90 text-white rounded flex items-center justify-center shadow pointer-events-none"
+            title="已锁定"
+          >
+            <Lock size={11} />
+          </div>
+        )}
+
+        {/* 【FEAT-04】自由旋转手柄：位于印章正上方（锁定时隐藏） */}
+        {selected && !isLocked && (
           <div
             className="absolute left-1/2 -top-5 -translate-x-1/2 w-4 h-4 bg-purple-500 border-2 border-white rounded-full cursor-grab active:cursor-grabbing shadow z-20"
             title="拖动旋转（按住 Shift 吸附 15°）"
@@ -195,37 +227,41 @@ export function StampOverlay({
           />
         )}
 
-        {/* 操作按钮 - 放在印章内部右上角，始终可点击 */}
-        <div className="absolute top-0 right-0 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-          <button
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation()
-              commitPosition({ rotation: (stamp.position.rotation + 15) % 360 })
-            }}
-            className="w-6 h-6 bg-blue-500 text-white rounded text-xs flex items-center justify-center hover:bg-blue-600 shadow cursor-pointer"
-            title="旋转15°"
-          >
-            <RotateCw size={14} />
-          </button>
-          <button
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation()
-              removePageStamp(pageIndex, stamp.id)
-            }}
-            className="w-6 h-6 bg-red-500 text-white rounded text-xs flex items-center justify-center hover:bg-red-600 shadow cursor-pointer"
-            title="删除印章"
-          >
-            <X size={14} />
-          </button>
-        </div>
+        {/* 操作按钮 - 放在印章内部右上角，锁定时隐藏 */}
+        {!isLocked && (
+          <div className="absolute top-0 right-0 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+            <button
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation()
+                commitPosition({ rotation: (stamp.position.rotation + 15) % 360 })
+              }}
+              className="w-6 h-6 bg-blue-500 text-white rounded text-xs flex items-center justify-center hover:bg-blue-600 shadow cursor-pointer"
+              title="旋转15°"
+            >
+              <RotateCw size={14} />
+            </button>
+            <button
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation()
+                removePageStamp(pageIndex, stamp.id)
+              }}
+              className="w-6 h-6 bg-red-500 text-white rounded text-xs flex items-center justify-center hover:bg-red-600 shadow cursor-pointer"
+              title="删除印章"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
 
         {/* 选中边框 */}
         <div
           className={`absolute inset-0 border-2 rounded pointer-events-none ${
             selected
-              ? 'border-blue-500 shadow-[0_0_0_2px_rgba(59,130,246,0.25)]'
+              ? isLocked
+                ? 'border-amber-500 shadow-[0_0_0_2px_rgba(245,158,11,0.25)]'
+                : 'border-blue-500 shadow-[0_0_0_2px_rgba(59,130,246,0.25)]'
               : 'border-blue-400/50 group-hover:border-blue-500'
           }`}
         />

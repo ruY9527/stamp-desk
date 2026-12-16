@@ -20,15 +20,29 @@ import {
   Monitor,
   Keyboard,
   FolderOpen,
+  CopyPlus,
+  Check,
+  X,
+  Images,
+  Merge,
+  History,
+  Type,
+  ShieldCheck,
+  RefreshCw,
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
-import { buildStampedFilePath } from '../utils/file'
+import { buildStampedFilePath, generateId } from '../utils/file'
 import { renderWatermarkTile } from '../utils/watermarkDraw'
+import { resolveStampImage, dynamicStampName } from '../utils/dynamicStampDraw'
+import { mergeAppendPdfs, openImagesAsPdf } from '../utils/pageOps'
 import { resolvePageRule } from '../../../core/pageRules'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 import { ExportOptionsModal } from './ExportOptionsModal'
+import { AuditLedgerModal } from './AuditLedgerModal'
 import { ShortcutsModal } from './ShortcutsModal'
+import { TextStampModal } from './TextStampModal'
+import { VerifyPdfModal } from './VerifyPdfModal'
 import { useTheme } from '../hooks/useTheme'
 import type { ThemeMode } from '../hooks/useTheme'
 import type {
@@ -38,33 +52,51 @@ import type {
   CrossPageStampInput,
   StampItem,
   WatermarkConfig,
+  DynamicRenderContext,
 } from '@shared/index'
 
-/** 从 store 状态解析出跨进程印章参数（普通章 + 骑缝章），供导出与批量共用 */
-export function resolveStampsForExport(): {
+/**
+ * 从 store 状态解析出跨进程印章参数（普通章 + 骑缝章），供导出与批量共用。
+ * 【FEAT-18】传入 indexOffset 时动态章按「当前日期 / 递增序号」实时重绘。
+ */
+export function resolveStampsForExport(
+  indexOffset = 0,
+  date: Date = new Date(),
+  ctxData?: DynamicRenderContext
+): {
   stamps: StampItem[]
   crossPageStamps: CrossPageStampInput[]
 } {
   const state = useStampStore.getState()
-  const { pageStamps, stampConfigs, crossPageStamps } = state
+  const { pageStamps, stampConfigs, crossPageStamps, pdfFile } = state
+  const mergedCtx: DynamicRenderContext = {
+    fileName: pdfFile?.fileName,
+    pageCount: pdfFile?.pageCount,
+    ...ctxData,
+    indexOffset: ctxData?.indexOffset ?? indexOffset,
+    date: ctxData?.date ?? date,
+  }
   const stamps: StampItem[] = []
 
   for (const stampsOfPage of Object.values(pageStamps)) {
     for (const stamp of stampsOfPage) {
       const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
       if (config) {
-        stamps.push({ imageBase64: config.imageBase64, position: stamp.position })
+        stamps.push({
+          imageBase64: resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64,
+          position: stamp.position,
+        })
       }
     }
   }
 
-  // BUG-01：骑缝章配置一并转换为跨进程输入
+  // BUG-01：骑缝章配置一并转换为跨进程输入（动态章同样按偏移重绘）
   const crossPageInputs: CrossPageStampInput[] = []
   for (const cps of crossPageStamps) {
     const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
     if (config) {
       crossPageInputs.push({
-        imageBase64: config.imageBase64,
+        imageBase64: resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64,
         side: cps.side,
         heightPercent: cps.heightPercent,
         topPercent: cps.topPercent,
@@ -73,6 +105,7 @@ export function resolveStampsForExport(): {
         pageRangeMode: cps.pageRangeMode,
         startPage: cps.startPage,
         endPage: cps.endPage,
+        blendMode: cps.blendMode,
       })
     }
   }
@@ -80,29 +113,42 @@ export function resolveStampsForExport(): {
   return { stamps, crossPageStamps: crossPageInputs }
 }
 
-/** 把模板中的印章/骑缝章/水印解析为跨进程参数（批量任务使用，支持 pageRule 展开） */
+/**
+ * 把模板中的印章/骑缝章/水印解析为跨进程参数（批量任务使用，支持 pageRule 展开）。
+ * 【FEAT-18/26/27】第 i 个批量任务传 indexOffset=i 与 ctxData，动态编号/文字/二维码章逐份重绘。
+ */
 export function resolveTemplateForExport(
   template: {
     stamps: Array<Pick<PageStamp, 'stampConfigId' | 'position' | 'pageRule'>>
     crossPageStamps?: CrossPageStampConfig[]
     watermark?: WatermarkConfig
   },
-  pageCount?: number
+  pageCount?: number,
+  indexOffset = 0,
+  date: Date = new Date(),
+  ctxData?: DynamicRenderContext
 ): { stamps: StampItem[]; crossPageStamps: CrossPageStampInput[]; watermark?: WatermarkConfig } {
   const stampConfigs = useStampStore.getState().stampConfigs
+  const mergedCtx: DynamicRenderContext = {
+    pageCount,
+    ...ctxData,
+    indexOffset: ctxData?.indexOffset ?? indexOffset,
+    date: ctxData?.date ?? date,
+  }
   const stamps: StampItem[] = []
   for (const stamp of template.stamps) {
     const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
     if (!config) continue
+    const imageBase64 = resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64
     if (stamp.pageRule && pageCount && pageCount > 0) {
       for (const pageIndex of resolvePageRule(stamp.pageRule, pageCount)) {
         stamps.push({
-          imageBase64: config.imageBase64,
+          imageBase64,
           position: { ...stamp.position, pageIndex },
         })
       }
     } else {
-      stamps.push({ imageBase64: config.imageBase64, position: stamp.position })
+      stamps.push({ imageBase64, position: stamp.position })
     }
   }
   const crossPageStamps: CrossPageStampInput[] = []
@@ -110,7 +156,7 @@ export function resolveTemplateForExport(
     const config = stampConfigs.find((c) => c.id === cps.stampConfigId)
     if (config) {
       crossPageStamps.push({
-        imageBase64: config.imageBase64,
+        imageBase64: resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64,
         side: cps.side,
         heightPercent: cps.heightPercent,
         topPercent: cps.topPercent,
@@ -119,6 +165,7 @@ export function resolveTemplateForExport(
         pageRangeMode: cps.pageRangeMode,
         startPage: cps.startPage,
         endPage: cps.endPage,
+        blendMode: cps.blendMode,
       })
     }
   }
@@ -143,6 +190,12 @@ export function Toolbar() {
   const resetWorkspace = useStampStore((s) => s.resetWorkspace)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
   const previewViewport = useStampStore((s) => s.previewViewport)
+  // 【FEAT-19】模板编辑态
+  const editingTemplateId = useStampStore((s) => s.editingTemplateId)
+  const templates = useStampStore((s) => s.templates)
+  const boundaryHint = useStampStore((s) => s.boundaryHint)
+  const exitTemplateEdit = useStampStore((s) => s.exitTemplateEdit)
+  const editingTemplate = templates.find((t) => t.id === editingTemplateId) || null
 
   // 【FEAT-11】页码输入框临时值（回车跳转到指定页）
   const [pageInput, setPageInput] = useState('')
@@ -152,6 +205,38 @@ export function Toolbar() {
   const { mode: themeMode, setMode: setThemeMode } = useTheme()
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showThemeMenu, setShowThemeMenu] = useState(false)
+  // 【FEAT-23】签章台账弹窗
+  const [showAudit, setShowAudit] = useState(false)
+  // 【FEAT-26】自由文字批注章弹窗
+  const [showTextStamp, setShowTextStamp] = useState(false)
+  // 【FEAT-32】签章与台账一键核验器弹窗
+  const [showVerify, setShowVerify] = useState(false)
+  // 【FEAT-33】检查更新中
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+
+  const handleCheckUpdate = async () => {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    try {
+      const res = await window.electronAPI.checkUpdate()
+      if (res.error) {
+        toast.warning(res.error)
+      } else if (res.hasUpdate && res.latestVersion) {
+        const go = await confirmDialog({
+          title: `发现新版本 v${res.latestVersion}`,
+          message: `当前版本 v${res.currentVersion}，最新版本 v${res.latestVersion}。是否前往 GitHub Release 下载更新？`,
+          confirmText: '前往下载',
+        })
+        if (go && res.releaseUrl) {
+          void window.electronAPI.openExternalUrl(res.releaseUrl)
+        }
+      } else {
+        toast.success(`当前已是最新版本（v${res.currentVersion}）`)
+      }
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   // 【FEAT-15】按 ? 键（Shift+/）打开快捷键速查；输入态不拦截
   useEffect(() => {
@@ -234,17 +319,78 @@ export function Toolbar() {
     }
   }
 
+  /** 【FEAT-20】合并追加 PDF 到当前文档末尾（自动刷新页数与缩略图） */
+  const handleMergeAppend = async () => {
+    if (!pdfFile) {
+      toast.warning('请先打开一份参考 PDF，再追加合并')
+      return
+    }
+    const paths = await window.electronAPI.selectPdf()
+    if (!paths || paths.length === 0) return
+    try {
+      const total = await mergeAppendPdfs(paths)
+      toast.success(`已追加 ${paths.length} 份 PDF，当前共 ${total} 页`)
+    } catch (err) {
+      toast.error('合并失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  /** 【FEAT-21】选择图片直接转 PDF 并载入工作台 */
+  const handleImagesToPdf = async () => {
+    const paths = await window.electronAPI.selectImages()
+    if (!paths || paths.length === 0) return
+    try {
+      await openImagesAsPdf(paths, 'a4-fit')
+      toast.success(`已把 ${paths.length} 张图片转为 PDF（A4 适配）`)
+    } catch (err) {
+      toast.error('图片转 PDF 失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
   /** 保存当前配置为模板 */
   const handleSaveTemplate = async () => {
     const template = useStampStore.getState().saveAsTemplate('模板_' + new Date().toLocaleDateString())
     const success = await window.electronAPI.saveTemplate(template)
     if (success) {
-      const templates = await window.electronAPI.listTemplates()
-      useStampStore.getState().setTemplates(templates)
+      const list = await window.electronAPI.listTemplates()
+      useStampStore.getState().setTemplates(list)
       toast.success('模板保存成功')
     } else {
       toast.error('模板保存失败')
     }
+  }
+
+  /** 【FEAT-19】以原模板 ID 原地覆盖更新（保留 isDefault 与 createdAt） */
+  const handleUpdateTemplate = async () => {
+    const updated = useStampStore.getState().buildTemplateUpdate()
+    if (!updated) {
+      toast.warning('当前不在模板编辑状态')
+      return
+    }
+    const success = await window.electronAPI.saveTemplate(updated)
+    if (!success) {
+      toast.error('模板更新失败')
+      return
+    }
+    const list = await window.electronAPI.listTemplates()
+    useStampStore.getState().setTemplates(list)
+    toast.success(`模板「${updated.name}」已更新`)
+  }
+
+  /** 【FEAT-19】另存为新模板（不改变原模板），并退出编辑态 */
+  const handleSaveTemplateAsNew = async () => {
+    const template = useStampStore.getState().saveAsTemplate(
+      (editingTemplate?.name || '模板') + '_副本'
+    )
+    const success = await window.electronAPI.saveTemplate(template)
+    if (!success) {
+      toast.error('另存模板失败')
+      return
+    }
+    const list = await window.electronAPI.listTemplates()
+    useStampStore.getState().setTemplates(list)
+    useStampStore.getState().exitTemplateEdit()
+    toast.success(`已另存为新模板：${template.name}`)
   }
 
   /** BUG-04：重置工作区前二次确认，且只清 PDF/布局，保留印章库与模板 */
@@ -262,6 +408,7 @@ export function Toolbar() {
   }
 
   return (
+    <>
     <div className="h-12 bg-white dark:bg-card border-b border-gray-200 dark:border-border flex items-center px-4 gap-3 shrink-0">
       {/* 左侧: 文件操作 */}
       <div className="flex items-center gap-2">
@@ -271,6 +418,24 @@ export function Toolbar() {
         >
           <FilePlus2 size={15} /> 打开PDF
         </button>
+        {/* 【FEAT-21】图片直接转 PDF */}
+        <button
+          onClick={() => void handleImagesToPdf()}
+          className="px-2 py-1.5 border border-gray-200 dark:border-border text-sm rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
+          title="选择 JPG/PNG 等图片，自动排版为 A4 PDF 后直接盖章"
+        >
+          <Images size={15} /> 图片转PDF
+        </button>
+        {/* 【FEAT-20】合并追加外部 PDF 到当前文档末尾 */}
+        {pdfFile && (
+          <button
+            onClick={() => void handleMergeAppend()}
+            className="px-2 py-1.5 border border-gray-200 dark:border-border text-sm rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
+            title="选择 PDF 追加到当前文档末尾（骑缝章可覆盖全部页面）"
+          >
+            <Merge size={15} /> 合并追加
+          </button>
+        )}
         {pdfFile && (
           <button
             onClick={handleExport}
@@ -410,8 +575,41 @@ export function Toolbar() {
         >
           <FolderOpen size={15} />
         </button>
+        {/* 【FEAT-23】签章台账 */}
+        <button
+          onClick={() => setShowAudit(true)}
+          className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
+          title="签章台账（本地盖章记录）"
+        >
+          <History size={15} />
+        </button>
+        {/* 【FEAT-32】PDF 签章与台账核验 */}
+        <button
+          onClick={() => setShowVerify(true)}
+          className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors text-emerald-600"
+          title="核验 PDF 数字签名与本机台账"
+        >
+          <ShieldCheck size={15} />
+        </button>
+        {/* 【FEAT-33】检查更新 */}
+        <button
+          onClick={() => void handleCheckUpdate()}
+          disabled={checkingUpdate}
+          className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors disabled:opacity-50"
+          title="检查新版本更新"
+        >
+          <RefreshCw size={15} className={checkingUpdate ? 'animate-spin' : ''} />
+        </button>
         {pdfFile && (
           <>
+            {/* 【FEAT-26】自由文字批注章 */}
+            <button
+              onClick={() => setShowTextStamp(true)}
+              className="px-2.5 py-1.5 text-sm border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
+              title="插入自由文字批注章（双击可二次编辑）"
+            >
+              <Type size={14} /> 文字批注
+            </button>
             <button
               onClick={handleSaveTemplate}
               className="px-3 py-1.5 text-sm border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
@@ -432,6 +630,89 @@ export function Toolbar() {
       {showExportOptions && <ExportOptionsModal onClose={() => setShowExportOptions(false)} />}
       {/* 【FEAT-15】快捷键速查弹窗 */}
       <ShortcutsModal open={showShortcuts} onOpenChange={setShowShortcuts} />
+      {/* 【FEAT-23】签章台账弹窗 */}
+      {showAudit && <AuditLedgerModal onClose={() => setShowAudit(false)} />}
+      {/* 【FEAT-32】签章与台账一键核验器 */}
+      {showVerify && <VerifyPdfModal onClose={() => setShowVerify(false)} />}
+      {/* 【FEAT-26】自由文字批注章弹窗 */}
+      {showTextStamp && (
+        <TextStampModal
+          onClose={() => setShowTextStamp(false)}
+          onPlace={({ base64, width, height, spec }) => {
+            const store = useStampStore.getState()
+            const cfgId = generateId()
+            store.addStampConfig({
+              id: cfgId,
+              name: dynamicStampName(spec),
+              imageBase64: base64,
+              mimeType: 'image/png',
+              defaultWidth: width,
+              defaultHeight: height,
+              category: '文字',
+              createdAt: Date.now(),
+              dynamicSpec: spec,
+              renderedAt: Date.now(),
+            })
+            const normW = 0.24
+            const aspect = height / Math.max(1, width)
+            const pageAspect =
+              store.currentPageSizePt.widthPt / Math.max(1, store.currentPageSizePt.heightPt)
+            const normH = Math.min(0.4, normW * aspect * pageAspect)
+            store.placeStamp(store.currentPage, {
+              stampConfigId: cfgId,
+              position: {
+                x: (1 - normW) / 2,
+                y: (1 - normH) / 2,
+                width: normW,
+                height: normH,
+                rotation: 0,
+                pageIndex: store.currentPage,
+                opacity: 1,
+                blendMode: 'multiply',
+              },
+            })
+          }}
+        />
+      )}
     </div>
+
+    {/* 【FEAT-19】模板编辑横幅：更新原模板 / 另存为新模板 / 退出编辑 */}
+    {editingTemplateId && (
+      <div className="h-9 px-4 flex items-center gap-2 shrink-0 bg-emerald-50 dark:bg-emerald-950/30 border-b border-emerald-200 dark:border-emerald-900 text-xs">
+        <span className="font-medium text-emerald-700 dark:text-emerald-400">
+          正在编辑模板：{editingTemplate?.name || editingTemplateId}
+        </span>
+        {boundaryHint && (
+          <span className="text-amber-600 dark:text-amber-400 truncate max-w-[420px]" title={boundaryHint}>
+            · {boundaryHint}
+          </span>
+        )}
+        <div className="ml-auto flex items-center gap-1.5">
+          <button
+            onClick={() => void handleUpdateTemplate()}
+            className="px-2 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1"
+            title="用当前画布布局覆盖原模板（ID 与默认标记不变）"
+          >
+            <Check size={12} /> 更新原模板
+          </button>
+          <button
+            onClick={() => void handleSaveTemplateAsNew()}
+            className="px-2 py-1 rounded border border-emerald-300 text-emerald-700 dark:border-emerald-800 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 flex items-center gap-1"
+          >
+            <CopyPlus size={12} /> 另存为新模板
+          </button>
+          <button
+            onClick={() => {
+              exitTemplateEdit()
+              toast.info('已退出模板编辑（画布布局保留）')
+            }}
+            className="px-2 py-1 rounded border border-gray-300 dark:border-border text-gray-600 dark:text-muted-foreground hover:bg-gray-100 dark:hover:bg-secondary flex items-center gap-1"
+          >
+            <X size={12} /> 退出编辑
+          </button>
+        </div>
+      </div>
+    )}
+    </>
   )
 }

@@ -21,7 +21,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 export async function rasterizePdfPages(
   pdfBytes: Uint8Array,
   dpi: 150 | 200 | 300 = 200,
-  onProgress?: (ratio: number) => void
+  onProgress?: (ratio: number) => void,
+  jpegQuality = 0.92
 ): Promise<FlattenPage[]> {
   // pdfjs 需要拷贝一份 ArrayBuffer，避免与主进程共享时被 detach
   const data = new Uint8Array(pdfBytes)
@@ -45,8 +46,9 @@ export async function rasterizePdfPages(
       const renderTask = page.render({ canvasContext: ctx, viewport })
       await renderTask.promise
 
-      // 质量 0.92 在体积与清晰度间平衡
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
+      // 【FEAT-30】支持自定义 JPEG 压缩质量（0.5~0.95）
+      const q = Math.max(0.5, Math.min(0.95, jpegQuality))
+      const dataUrl = canvas.toDataURL('image/jpeg', q)
       const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
       const ptViewport = page.getViewport({ scale: 1 })
       pages.push({

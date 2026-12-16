@@ -7,12 +7,13 @@ import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
+import { TextStampModal } from './TextStampModal'
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { resolveCrossPageIndices } from '../../../core/pdfMath'
 import { watermarkPreviewStyle } from '../utils/watermarkDraw'
 import type { SnapLine } from '../utils/alignment'
-import type { CrossPageStampConfig } from '@shared/index'
+import type { CrossPageStampConfig, StampConfig } from '@shared/index'
 
 // 设置pdf.js worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -34,6 +35,7 @@ export function PdfPreview() {
   const pdfFile = useStampStore((s) => s.pdfFile)
   const setCurrentPageSizePt = useStampStore((s) => s.setCurrentPageSizePt)
   const selectPlacedStamp = useStampStore((s) => s.selectPlacedStamp)
+  const setSelectedPlacedStamps = useStampStore((s) => s.setSelectedPlacedStamps)
   // 【FEAT-13】水印预览 / 【FEAT-11】视口尺寸与 Ctrl+滚轮缩放
   const watermark = useStampStore((s) => s.watermark)
   const setPreviewViewport = useStampStore((s) => s.setPreviewViewport)
@@ -44,6 +46,11 @@ export function PdfPreview() {
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
   const [rendering, setRendering] = useState(false)
   const [snapLines, setSnapLines] = useState<SnapLine[]>([])
+  // 【FEAT-25】空白处拖拽框选多枚印章
+  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
+  const marqueeMovedRef = useRef(false)
+  // 【FEAT-26】双击画布自由文字章时的二次编辑对象
+  const [editingTextConfig, setEditingTextConfig] = useState<StampConfig | null>(null)
 
   // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态），传副本防 Worker detach
   useEffect(() => {
@@ -152,6 +159,10 @@ export function PdfPreview() {
   /** 点击PDF页面放置印章：按 canvas 实际像素比例计算尺寸，修正非正方形页面变形（BUG-03） */
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      if (marqueeMovedRef.current) {
+        marqueeMovedRef.current = false
+        return
+      }
       // 【FEAT-04】点击空白处取消画布印章选中（点印章本体已被 StampOverlay stopPropagation）
       if (!selectedStampId) {
         selectPlacedStamp(null)
@@ -239,13 +250,58 @@ export function PdfPreview() {
             height: stampHeightPx,
             left: -((sliceX / imgW) * totalWidthPx),
             top: 0,
-            // 【FEAT-01】骑缝章透明度
+            // 【FEAT-01】骑缝章透明度 / 【FEAT-25】正片叠底
             opacity: cps.opacity ?? 1,
+            mixBlendMode: cps.blendMode === 'multiply' ? 'multiply' : 'normal',
           }}
           draggable={false}
         />
       </div>
     )
+  }
+
+  /** 【FEAT-25】空白处按下鼠标拖拽框选多枚印章（仅未选中待盖章印章库项时启用） */
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (selectedStampId || e.button !== 0 || !canvasRef.current || canvasSize.width <= 0) return
+    if (e.target !== canvasRef.current) return
+    const rect = canvasRef.current.getBoundingClientRect()
+    const startX = e.clientX - rect.left
+    const startY = e.clientY - rect.top
+    marqueeMovedRef.current = false
+
+    const onMove = (ev: MouseEvent) => {
+      const curX = Math.max(0, Math.min(canvasSize.width, ev.clientX - rect.left))
+      const curY = Math.max(0, Math.min(canvasSize.height, ev.clientY - rect.top))
+      if (Math.abs(curX - startX) > 4 || Math.abs(curY - startY) > 4) {
+        marqueeMovedRef.current = true
+        setMarquee({ x1: startX, y1: startY, x2: curX, y2: curY })
+      }
+    }
+
+    const onUp = (ev: MouseEvent) => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      if (marqueeMovedRef.current) {
+        const endX = Math.max(0, Math.min(canvasSize.width, ev.clientX - rect.left))
+        const endY = Math.max(0, Math.min(canvasSize.height, ev.clientY - rect.top))
+        const left = Math.min(startX, endX) / canvasSize.width
+        const right = Math.max(startX, endX) / canvasSize.width
+        const top = Math.min(startY, endY) / canvasSize.height
+        const bottom = Math.max(startY, endY) / canvasSize.height
+        const hits = currentPageStamps
+          .filter((s) => {
+            const sx2 = s.position.x + s.position.width
+            const sy2 = s.position.y + s.position.height
+            return s.position.x <= right && sx2 >= left && s.position.y <= bottom && sy2 >= top
+          })
+          .map((s) => s.id)
+        setSelectedPlacedStamps(hits)
+      }
+      setMarquee(null)
+    }
+
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
   }
 
   return (
@@ -258,6 +314,7 @@ export function PdfPreview() {
         <div
           className="relative inline-block shadow-lg stamp-drop-zone"
           onClick={handleCanvasClick}
+          onMouseDown={handleCanvasMouseDown}
           style={{ width: canvasSize.width || undefined, height: canvasSize.height || undefined }}
         >
           <canvas ref={canvasRef} className="block bg-white" />
@@ -294,9 +351,23 @@ export function PdfPreview() {
                   canvasHeight={canvasSize.height}
                   pageIndex={currentPage}
                   onSnapLinesChange={setSnapLines}
+                  onEditTextStamp={(cfg) => setEditingTextConfig(cfg)}
                 />
               )
             })}
+
+          {/* 【FEAT-25】框选矩形 */}
+          {marquee && (
+            <div
+              className="absolute border border-blue-500 bg-blue-500/15 pointer-events-none z-40"
+              style={{
+                left: Math.min(marquee.x1, marquee.x2),
+                top: Math.min(marquee.y1, marquee.y2),
+                width: Math.abs(marquee.x2 - marquee.x1),
+                height: Math.abs(marquee.y2 - marquee.y1),
+              }}
+            />
+          )}
 
           {/* 【FEAT-04】对齐吸附参考线（蓝色虚线） */}
           {snapLines.map((line, idx) =>
@@ -323,6 +394,14 @@ export function PdfPreview() {
           )}
         </div>
       </div>
+
+      {/* 【FEAT-26】双击自由文字章原地二次编辑弹窗 */}
+      {editingTextConfig && (
+        <TextStampModal
+          editingConfig={editingTextConfig}
+          onClose={() => setEditingTextConfig(null)}
+        />
+      )}
     </div>
   )
 }

@@ -17,11 +17,22 @@ import type {
   PdfMeta,
   WatchConfig,
   WatchStatus,
+  WatchStatusSummary,
   WatchLogEntry,
   FlattenPage,
   FlattenOptions,
   CertInfo,
   SignPdfParams,
+  WriteBatchOutputParams,
+  WriteBatchOutputResult,
+  PdfPageOp,
+  PdfBytesResult,
+  ImageToPdfMode,
+  WatchRule,
+  AppPrefs,
+  AuditRecord,
+  AuditRecordInput,
+  AuditQueryFilter,
 } from '../types'
 
 /** 暴露给渲染进程的 API（类型与 ElectronAPI 严格对齐） */
@@ -52,10 +63,14 @@ const electronAPI: ElectronAPI = {
   saveFile: (data: Uint8Array, defaultName: string) =>
     ipcRenderer.invoke(IpcChannels.SAVE_FILE, data, defaultName),
 
-  /** 批量处理 PDF（FEAT-08/09：透传输出策略与并发度） */
+  /** 批量处理 PDF（FEAT-08/09：透传输出策略与并发度；FEAT-17：透传安全导出选项） */
   batchProcess: (
     tasks: BatchTaskParams[],
-    options?: { outputOptions?: import('../types').BatchOutputOptions; concurrency?: number }
+    options?: {
+      outputOptions?: import('../types').BatchOutputOptions
+      concurrency?: number
+      security?: import('../types').BatchSecurityOptions
+    }
   ) =>
     ipcRenderer.invoke(IpcChannels.BATCH_PROCESS, {
       tasks,
@@ -113,8 +128,8 @@ const electronAPI: ElectronAPI = {
   /** 【FEAT-10】停止热文件夹监控 */
   stopWatch: () => ipcRenderer.invoke(IpcChannels.STOP_WATCH) as Promise<void>,
 
-  /** 【FEAT-10】查询监控状态 */
-  getWatchStatus: () => ipcRenderer.invoke(IpcChannels.GET_WATCH_STATUS) as Promise<WatchStatus>,
+  /** 【FEAT-10/22】查询监控状态（多规则汇总） */
+  getWatchStatus: () => ipcRenderer.invoke(IpcChannels.GET_WATCH_STATUS) as Promise<WatchStatusSummary>,
 
   /** 【FEAT-10】监听监控日志，返回取消订阅函数 */
   onWatchLog: (callback: (entry: WatchLogEntry) => void) => {
@@ -145,6 +160,116 @@ const electronAPI: ElectronAPI = {
 
   /** 【FEAT-16】获取应用日志目录路径 */
   getLogDir: () => ipcRenderer.invoke(IpcChannels.GET_LOG_DIR) as Promise<string>,
+
+  /** 【FEAT-17】按输出策略把最终字节写盘（扁平化批量流水线） */
+  writeBatchOutput: (params: WriteBatchOutputParams) =>
+    ipcRenderer.invoke(IpcChannels.WRITE_BATCH_OUTPUT, params) as Promise<WriteBatchOutputResult>,
+
+  /** 【FEAT-20】页面管理：删页 / 旋转 / 调序，返回新字节流 */
+  manipulatePdfPages: (pdfBytes: Uint8Array, ops: PdfPageOp[]) =>
+    ipcRenderer.invoke(IpcChannels.MANIPULATE_PDF_PAGES, pdfBytes, ops) as Promise<Uint8Array>,
+
+  /** 【FEAT-20】按序合并多个 PDF（baseBytes 为内存中的当前文档，置于最前） */
+  mergePdfFiles: (filePaths: string[], baseBytes?: Uint8Array) =>
+    ipcRenderer.invoke(IpcChannels.MERGE_PDF_FILES, filePaths, baseBytes) as Promise<PdfBytesResult>,
+
+  /** 【FEAT-21】选择图片文件（多选） */
+  selectImages: () => ipcRenderer.invoke(IpcChannels.SELECT_IMAGES) as Promise<string[] | null>,
+
+  /** 【FEAT-21】图片转 PDF */
+  imagesToPdf: (filePaths: string[], mode?: ImageToPdfMode) =>
+    ipcRenderer.invoke(IpcChannels.IMAGES_TO_PDF, filePaths, mode) as Promise<PdfBytesResult>,
+
+  /** 【FEAT-22】热文件夹规则 */
+  listWatchRules: () => ipcRenderer.invoke(IpcChannels.LIST_WATCH_RULES) as Promise<WatchRule[]>,
+
+  saveWatchRule: (rule: WatchRule) =>
+    ipcRenderer.invoke(IpcChannels.SAVE_WATCH_RULE, rule) as Promise<WatchRule[]>,
+
+  deleteWatchRule: (ruleId: string) =>
+    ipcRenderer.invoke(IpcChannels.DELETE_WATCH_RULE, ruleId) as Promise<WatchRule[]>,
+
+  toggleWatchRule: (ruleId: string, enabled: boolean) =>
+    ipcRenderer.invoke(IpcChannels.TOGGLE_WATCH_RULE, ruleId, enabled) as Promise<WatchRule[]>,
+
+  /** 【FEAT-22】托盘常驻偏好 */
+  getTraySetting: () => ipcRenderer.invoke(IpcChannels.GET_TRAY_SETTING) as Promise<AppPrefs>,
+
+  setTraySetting: (prefs: Partial<AppPrefs>) =>
+    ipcRenderer.invoke(IpcChannels.SET_TRAY_SETTING, prefs) as Promise<AppPrefs>,
+
+  /** 【FEAT-23】签章台账 */
+  appendAuditRecord: (record: AuditRecordInput) =>
+    ipcRenderer.invoke(IpcChannels.APPEND_AUDIT_RECORD, record) as Promise<boolean>,
+
+  queryAuditRecords: (filter?: AuditQueryFilter) =>
+    ipcRenderer.invoke(IpcChannels.QUERY_AUDIT_RECORDS, filter) as Promise<AuditRecord[]>,
+
+  exportAuditCsv: (records: AuditRecord[], defaultName: string) =>
+    ipcRenderer.invoke(IpcChannels.EXPORT_AUDIT_CSV, records, defaultName) as Promise<string | null>,
+
+  clearAuditRecords: () => ipcRenderer.invoke(IpcChannels.CLEAR_AUDIT_RECORDS) as Promise<boolean>,
+
+  /** 【FEAT-27】计算文件或内存字节的 SHA-256 */
+  hashPdfBytes: (input: { filePath?: string; bytes?: Uint8Array }) =>
+    ipcRenderer.invoke(IpcChannels.HASH_PDF_BYTES, input) as Promise<string>,
+
+  /** 【FEAT-28】批量文件名自动路由规则 */
+  listRoutingRules: () =>
+    ipcRenderer.invoke(IpcChannels.LIST_ROUTING_RULES) as Promise<
+      import('../core/batchRouter').BatchRoutingRule[]
+    >,
+
+  saveRoutingRules: (rules: import('../core/batchRouter').BatchRoutingRule[]) =>
+    ipcRenderer.invoke(IpcChannels.SAVE_ROUTING_RULES, rules) as Promise<boolean>,
+
+  /** 【FEAT-30】提取指定页 / 拆分 PDF */
+  extractPdfPages: (pdfBytes: Uint8Array, pageIndices: number[]) =>
+    ipcRenderer.invoke(IpcChannels.EXTRACT_PDF_PAGES, pdfBytes, pageIndices) as Promise<PdfBytesResult>,
+
+  splitPdfToDir: (pdfBytes: Uint8Array, chunks: number[][], outputDir: string, baseName: string) =>
+    ipcRenderer.invoke(IpcChannels.SPLIT_PDF_TO_DIR, pdfBytes, chunks, outputDir, baseName) as Promise<string[]>,
+
+  /** 【FEAT-31】自签名 P12 证书生成 */
+  generateSelfSignedCert: (params: import('../types').GenerateCertParams) =>
+    ipcRenderer.invoke(IpcChannels.GENERATE_SELF_SIGNED_CERT, params) as Promise<string | null>,
+
+  /** 【FEAT-32】PDF 签章与台账一键核验 */
+  verifyPdfSignature: (filePath: string) =>
+    ipcRenderer.invoke(IpcChannels.VERIFY_PDF_SIGNATURE, filePath) as Promise<
+      import('../core/verifyStatus').PdfVerifyReport
+    >,
+
+  /** 【FEAT-33】最近打开文档 */
+  listRecentFiles: () =>
+    ipcRenderer.invoke(IpcChannels.LIST_RECENT_FILES) as Promise<
+      import('../types').RecentFileItem[]
+    >,
+  addRecentFile: (item: Omit<import('../types').RecentFileItem, 'openedAt'>) =>
+    ipcRenderer.invoke(IpcChannels.ADD_RECENT_FILE, item) as Promise<
+      import('../types').RecentFileItem[]
+    >,
+  clearRecentFiles: () => ipcRenderer.invoke(IpcChannels.CLEAR_RECENT_FILES) as Promise<boolean>,
+
+  /** 【FEAT-33】工作区草稿自动恢复 */
+  loadDraft: () =>
+    ipcRenderer.invoke(IpcChannels.LOAD_DRAFT) as Promise<import('../types').WorkspaceDraft | null>,
+  saveDraft: (draft: import('../types').WorkspaceDraft) =>
+    ipcRenderer.invoke(IpcChannels.SAVE_DRAFT, draft) as Promise<boolean>,
+  clearDraft: () => ipcRenderer.invoke(IpcChannels.CLEAR_DRAFT) as Promise<boolean>,
+
+  /** 【FEAT-33】检查更新 / 打开外部链接 / 外部文件关联打开监听 */
+  checkUpdate: () =>
+    ipcRenderer.invoke(IpcChannels.CHECK_UPDATE) as Promise<import('../types').UpdateCheckResult>,
+  openExternalUrl: (url: string) =>
+    ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_URL, url) as Promise<void>,
+  onOpenExternalPdf: (callback: (filePath: string) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, filePath: string) => callback(filePath)
+    ipcRenderer.on(IpcChannels.OPEN_EXTERNAL_PDF, handler)
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.OPEN_EXTERNAL_PDF, handler)
+    }
+  },
 
   /** 监听批量处理进度，返回取消订阅函数 */
   onBatchProgress: (callback: (progress: BatchProgress) => void) => {

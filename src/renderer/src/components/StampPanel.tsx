@@ -13,8 +13,10 @@ import { confirmDialog } from './ConfirmDialog'
 import { StampCutoutModal } from './StampCutoutModal'
 import { StampGeneratorModal } from './StampGeneratorModal'
 import { DateStampModal } from './DateStampModal'
+import type { DynamicStampPlacePayload } from './DateStampModal'
 import { SignaturePadModal } from './SignaturePadModal'
 import { WatermarkPanel } from './WatermarkPanel'
+import { dynamicStampBadge } from '../../../core/dynamicStamp'
 import type { StampConfig, CrossPageStampConfig } from '@shared/index'
 
 /** 【FEAT-07】预设分类筛选标签 */
@@ -53,6 +55,7 @@ export function StampPanel() {
   const templates = useStampStore((s) => s.templates)
   const setTemplates = useStampStore((s) => s.setTemplates)
   const loadFromTemplate = useStampStore((s) => s.loadFromTemplate)
+  const beginTemplateEdit = useStampStore((s) => s.beginTemplateEdit)
   const deleteTemplate = useStampStore((s) => s.deleteTemplate)
   const defaultTemplateId = useStampStore((s) => s.defaultTemplateId)
   const setDefaultTemplateId = useStampStore((s) => s.setDefaultTemplateId)
@@ -239,18 +242,23 @@ export function StampPanel() {
     setEditingTemplateId(null)
   }
 
-  /** 【FEAT-13】日期章放置到当前页：先建配置再按 40mm 物理宽度放置到右下 */
-  const handleDateStampPlace = (base64: string, width: number, height: number) => {
+  /** 【FEAT-13/18】日期章 / 编号章放置到当前页：先建配置再按 40mm 物理宽度放置到右下 */
+  const handleDateStampPlace = (payload: DynamicStampPlacePayload) => {
+    const { base64, width, height, spec } = payload
     const config: StampConfig = {
       id: generateId(),
-      name: `日期章_${Date.now()}`,
+      name: `动态章_${Date.now()}`,
       imageBase64: base64,
       mimeType: 'image/png',
       defaultWidth: width,
       defaultHeight: height,
       defaultWidthMm: 40,
-      category: '公章',
+      category: spec.kind === 'qr' ? '防伪' : spec.kind === 'text' ? '文字' : '公章',
       createdAt: Date.now(),
+      // 【FEAT-18/26/27】放置到画布的动态章同样保留动态规格，导出时按当天/序号/哈希重绘
+      ...(spec.kind !== 'date' || spec.useCurrentDate
+        ? { dynamicSpec: spec, renderedAt: Date.now() }
+        : {}),
     }
     addStampConfig(config)
     const pageW = currentPageSizePt.widthPt || 595.28
@@ -274,6 +282,19 @@ export function StampPanel() {
 
   /** 当前页码（未打开 PDF 时为 0） */
   const currentPageSafe = () => useStampStore.getState().currentPage
+
+  /** 【FEAT-19】载入已有模板进入可视化编辑（需先打开参考 PDF） */
+  const handleLoadTemplateForEdit = (tpl: { id: string; name: string }) => {
+    const full = templates.find((t) => t.id === tpl.id)
+    if (!full) return
+    if (!pdfFile) {
+      toast.warning('请先打开一份参考 PDF，再进入模板编辑')
+      return
+    }
+    beginTemplateEdit(full)
+    setViewingTemplateId(null)
+    toast.success(`已载入模板「${full.name}」，微调后点击顶部「更新原模板」`)
+  }
 
   /** 添加骑缝章（BUG-01：补唯一 id，参数走编辑控件） */
   const handleAddCrossPageStamp = () => {
@@ -451,6 +472,12 @@ export function StampPanel() {
                       />
                     )}
                     <p className="text-xs text-gray-600 mt-1 truncate">{config.name}</p>
+                    {/* 【FEAT-18】动态章徽标 */}
+                    {dynamicStampBadge(config.dynamicSpec) && (
+                      <span className="absolute top-1 left-1 text-[10px] leading-none px-1 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200">
+                        {dynamicStampBadge(config.dynamicSpec)}
+                      </span>
+                    )}
                     {/* 【FEAT-07】分类标签 */}
                     <button
                       onClick={(e) => {
@@ -548,6 +575,17 @@ export function StampPanel() {
                       )}
                     </p>
                     <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                      {/* 【FEAT-19】载入编辑：回显到画布后可原地更新 */}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleLoadTemplateForEdit(tpl)
+                        }}
+                        className="text-xs text-emerald-600 hover:underline"
+                        title="载入到画布进行可视化微调"
+                      >
+                        载入编辑
+                      </button>
                       <button
                         onClick={(e) => handleStartRename(tpl, e)}
                         className="text-xs text-blue-500 hover:underline"
@@ -672,6 +710,14 @@ export function StampPanel() {
                 className="w-full py-2 bg-blue-500 text-white text-sm rounded-lg hover:bg-blue-600 transition-colors"
               >
                 应用模板
+              </button>
+
+              {/* 【FEAT-19】载入编辑：在画布上微调后原地更新 */}
+              <button
+                onClick={() => handleLoadTemplateForEdit(tpl)}
+                className="w-full py-2 border border-emerald-300 text-emerald-700 text-sm rounded-lg hover:bg-emerald-50 transition-colors"
+              >
+                载入编辑（微调后更新原模板）
               </button>
             </div>
           )

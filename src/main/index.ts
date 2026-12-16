@@ -5,23 +5,121 @@
  * - ipc/registerHandlers.ts：IPC 通道注册
  * - services/pdfService.ts：PDF 处理引擎
  * - services/storageService.ts：印章库与模板持久化
+ * - prefs.ts：应用偏好内存缓存（FEAT-22）
+ * - tray.ts：系统托盘常驻（FEAT-22）
  */
 
 import { app, BrowserWindow } from 'electron'
-import { createWindow, setupDockIcon } from './window'
+import fs from 'fs'
+import { createWindow, getMainWindow, setupDockIcon, showMainWindow } from './window'
 import { registerIpcHandlers } from './ipc/registerHandlers'
 import { logService } from './services/logService'
-import { restoreWatch } from './services/watchService'
+import { restoreWatch, stopAllRuntimes } from './services/watchService'
+import { getCachedPrefs, loadPrefs } from './prefs'
+import { createTray, destroyTray } from './tray'
+import { destroyHeadlessWorker } from './headlessWorker'
+import { IpcChannels } from '../types'
+
+/**
+ * 【FEAT-22】是否处于「彻底退出」流程。
+ * 为 true 时关闭窗口不再拦截，before-quit 里统一清理热文件夹句柄。
+ */
+let quitting = false
+
+/** 判断当前是否在彻底退出过程中 */
+export function isQuitting(): boolean {
+  return quitting
+}
+
+/** 【FEAT-33】从命令行参数中提取传入的 PDF 文件路径 */
+function extractPdfArg(argv: string[]): string | null {
+  for (const arg of argv.slice(1)) {
+    if (!arg || arg.startsWith('-')) continue
+    if (arg.toLowerCase().endsWith('.pdf')) {
+      try {
+        if (fs.existsSync(arg)) return arg
+      } catch {
+        // 忽略无效路径
+      }
+    }
+  }
+  return null
+}
+
+let pendingExternalPdf: string | null = extractPdfArg(process.argv)
+
+function dispatchExternalPdf(filePath: string): void {
+  const win = getMainWindow()
+  if (win && !win.isDestroyed()) {
+    showMainWindow()
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', () => {
+        win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, filePath)
+      })
+    } else {
+      win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, filePath)
+    }
+  } else {
+    pendingExternalPdf = filePath
+  }
+}
+
+// 【FEAT-33】单实例锁：系统右键/双击打开 PDF 时复用已有窗口
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', (_event, argv) => {
+    showMainWindow()
+    const pdfArg = extractPdfArg(argv)
+    if (pdfArg) dispatchExternalPdf(pdfArg)
+  })
+}
+
+// macOS 文件关联 open-file 事件
+app.on('open-file', (event, filePath) => {
+  event.preventDefault()
+  if (filePath.toLowerCase().endsWith('.pdf')) {
+    dispatchExternalPdf(filePath)
+  }
+})
 
 /** 应用就绪后创建窗口 */
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  if (!gotLock) return
   // 【FEAT-16】日志服务尽早初始化：清理旧日志 + 捕获进程级异常
   logService.init()
   setupDockIcon()
+  // 【FEAT-22】偏好先入内存，close 事件里才能同步判断
+  await loadPrefs()
   registerIpcHandlers()
-  createWindow()
-  // 【FEAT-10】恢复上次持久化的热文件夹监控（目录失效时内部自动清理）
-  void restoreWatch()
+  const startHidden = process.argv.includes('--hidden') && getCachedPrefs().minimizeToTray
+  const win = createWindow({ show: !startHidden })
+  if (startHidden) createTray()
+
+  if (pendingExternalPdf) {
+    const fileToOpen = pendingExternalPdf
+    pendingExternalPdf = null
+    win.webContents.once('did-finish-load', () => {
+      win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, fileToOpen)
+    })
+  }
+
+  // 【FEAT-22】关闭窗口时按偏好缩到托盘；未开启则保持原有「关闭即退出」行为
+  win.on('close', (event) => {
+    if (quitting) return
+    const prefs = getCachedPrefs()
+    if (!prefs.minimizeToTray) return
+    event.preventDefault()
+    createTray()
+    win.hide()
+  })
+
+  // 【FEAT-10/22】恢复上次启用的热文件夹规则（目录失效时只记录日志，不阻塞启动）
+  await restoreWatch()
+  // 迁移后可能刚写入「开启托盘」，这里同步刷新缓存
+  await loadPrefs()
+  if (getCachedPrefs().minimizeToTray) createTray()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -30,9 +128,24 @@ app.whenReady().then(() => {
   })
 })
 
-/** 所有窗口关闭时退出应用（macOS 除外） */
+/** 所有窗口关闭时退出应用（macOS 除外）；开启托盘常驻时保持后台监控 */
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    if (getCachedPrefs().minimizeToTray) return
     app.quit()
   }
+})
+
+/**
+ * 【FEAT-22】彻底退出：关闭全部 fs.watch 句柄并销毁托盘图标，防止进程残留。
+ */
+app.on('before-quit', () => {
+  quitting = true
+  try {
+    stopAllRuntimes()
+  } catch (err) {
+    logService.warn(`退出时关闭监控句柄失败：${String(err)}`)
+  }
+  destroyHeadlessWorker()
+  destroyTray()
 })

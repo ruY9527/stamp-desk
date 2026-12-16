@@ -24,13 +24,15 @@ export function getMainWindow(): BrowserWindow | null {
 /**
  * 创建主窗口
  * 【BUG-13】图标路径指向 resources 目录（已加入 package.json build.files）
+ * 【FEAT-22】返回窗口实例，由 index.ts 绑定「关闭最小化到托盘」逻辑
  */
-export function createWindow(): void {
+export function createWindow(options?: { show?: boolean }): BrowserWindow {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
     minWidth: 1000,
     minHeight: 700,
+    show: options?.show !== false,
     title: 'StampDesk - PDF自动盖章工具',
     icon: path.join(
       __dirname,
@@ -55,6 +57,21 @@ export function createWindow(): void {
   mainWindow.on('closed', () => {
     mainWindow = null
   })
+
+  return mainWindow
+}
+
+/**
+ * 【FEAT-22】显示并聚焦主窗口（托盘菜单 / 二次启动时使用）
+ */
+export function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
 }
 
 /**

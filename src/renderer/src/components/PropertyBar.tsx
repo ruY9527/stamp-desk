@@ -10,7 +10,24 @@
  * 保证与页面物理尺寸（A4=210×297mm）一致，且旧版无 mm 字段数据不受影响。
  */
 
-import { AlignCenter, AlignCenterVertical, Copy, Clipboard, Undo2, Redo2 } from 'lucide-react'
+import {
+  AlignCenter,
+  AlignCenterVertical,
+  AlignStartVertical,
+  AlignEndVertical,
+  AlignStartHorizontal,
+  AlignEndHorizontal,
+  AlignHorizontalSpaceAround,
+  AlignVerticalSpaceAround,
+  Blend,
+  Lock,
+  Unlock,
+  Trash2,
+  Copy,
+  Clipboard,
+  Undo2,
+  Redo2,
+} from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import {
   STAMP_SIZE_PRESETS,
@@ -20,9 +37,14 @@ import {
 
 export function PropertyBar() {
   const selectedPlacedStampId = useStampStore((s) => s.selectedPlacedStampId)
+  const selectedPlacedStampIds = useStampStore((s) => s.selectedPlacedStampIds)
   const pageStamps = useStampStore((s) => s.pageStamps)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
   const updateSelectedStamp = useStampStore((s) => s.updateSelectedStamp)
+  const updateSelectedStampsBatch = useStampStore((s) => s.updateSelectedStampsBatch)
+  const alignSelectedStamps = useStampStore((s) => s.alignSelectedStamps)
+  const distributeSelectedStamps = useStampStore((s) => s.distributeSelectedStamps)
+  const removeSelectedStamps = useStampStore((s) => s.removeSelectedStamps)
   const pushHistory = useStampStore((s) => s.pushHistory)
   const centerSelectedStamp = useStampStore((s) => s.centerSelectedStamp)
   const duplicateSelectedToPages = useStampStore((s) => s.duplicateSelectedToPages)
@@ -105,8 +127,73 @@ export function PropertyBar() {
         </button>
       </div>
 
-      {!pos ? (
-        <span className="text-gray-400">点击画布上的印章以编辑属性</span>
+      {selectedPlacedStampIds.length > 1 ? (
+        /* 【FEAT-25】多选对齐 / 分布 / 批量融合 / 批量锁定工具栏 */
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 font-medium">
+            已选 {selectedPlacedStampIds.length} 枚
+          </span>
+          <div className="flex items-center gap-0.5 border-r border-gray-200 dark:border-border pr-2">
+            <button onClick={() => alignSelectedStamps('left')} title="左对齐" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+              <AlignStartVertical size={15} />
+            </button>
+            <button onClick={() => alignSelectedStamps('centerX')} title="水平居中对齐" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+              <AlignCenter size={15} />
+            </button>
+            <button onClick={() => alignSelectedStamps('right')} title="右对齐" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+              <AlignEndVertical size={15} />
+            </button>
+            <button onClick={() => alignSelectedStamps('top')} title="顶对齐" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+              <AlignStartHorizontal size={15} />
+            </button>
+            <button onClick={() => alignSelectedStamps('centerY')} title="垂直居中对齐" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+              <AlignCenterVertical size={15} />
+            </button>
+            <button onClick={() => alignSelectedStamps('bottom')} title="底对齐" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+              <AlignEndHorizontal size={15} />
+            </button>
+          </div>
+          {selectedPlacedStampIds.length >= 3 && (
+            <div className="flex items-center gap-0.5 border-r border-gray-200 dark:border-border pr-2">
+              <button onClick={() => distributeSelectedStamps('horizontal')} title="水平等距分布" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+                <AlignHorizontalSpaceAround size={15} />
+              </button>
+              <button onClick={() => distributeSelectedStamps('vertical')} title="垂直等距分布" className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-secondary">
+                <AlignVerticalSpaceAround size={15} />
+              </button>
+            </div>
+          )}
+          <button
+            onClick={() => updateSelectedStampsBatch({ blendMode: 'multiply' })}
+            className="px-2 py-1 rounded border border-gray-200 dark:border-border hover:bg-gray-100 dark:hover:bg-secondary flex items-center gap-1"
+            title="全部设为正片叠底（红章透黑字）"
+          >
+            <Blend size={13} /> 正片叠底
+          </button>
+          <button
+            onClick={() => updateSelectedStampsBatch({ locked: true })}
+            className="px-2 py-1 rounded border border-gray-200 dark:border-border hover:bg-gray-100 dark:hover:bg-secondary flex items-center gap-1"
+            title="批量锁定位置"
+          >
+            <Lock size={13} /> 锁定
+          </button>
+          <button
+            onClick={() => updateSelectedStampsBatch({ locked: false })}
+            className="px-2 py-1 rounded border border-gray-200 dark:border-border hover:bg-gray-100 dark:hover:bg-secondary flex items-center gap-1"
+            title="批量解锁"
+          >
+            <Unlock size={13} /> 解锁
+          </button>
+          <button
+            onClick={removeSelectedStamps}
+            className="px-2 py-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-1"
+            title="删除选中的未锁定印章"
+          >
+            <Trash2 size={13} /> 删除
+          </button>
+        </div>
+      ) : !pos ? (
+        <span className="text-gray-400">点击画布上的印章以编辑属性（Shift+点击或空白框选可多选对齐）</span>
       ) : (
         <>
           {/* 【FEAT-02】物理尺寸预设 */}
@@ -200,6 +287,37 @@ export function PropertyBar() {
               className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"
             >
               <AlignCenterVertical size={15} />
+            </button>
+          </div>
+
+          {/* 【FEAT-25】正片叠底（真实印泥透字） + 锁定/解锁 */}
+          <div className="flex items-center gap-1.5 border-l border-gray-200 dark:border-border pl-3">
+            <button
+              onClick={() =>
+                updateSelectedStamp({
+                  blendMode: pos.blendMode === 'multiply' ? 'normal' : 'multiply',
+                })
+              }
+              title="正片叠底：红章压在黑字上时清晰透出底字，还原纸质盖章质感"
+              className={`px-2 py-1 rounded border text-xs flex items-center gap-1 transition-colors ${
+                pos.blendMode === 'multiply'
+                  ? 'bg-red-50 border-red-300 text-red-700 dark:bg-red-950/40 dark:border-red-700 dark:text-red-300'
+                  : 'border-gray-200 dark:border-border text-gray-600 dark:text-muted-foreground hover:bg-gray-100 dark:hover:bg-secondary'
+              }`}
+            >
+              <Blend size={13} /> 正片叠底
+            </button>
+            <button
+              onClick={() => updateSelectedStamp({ locked: !pos.locked })}
+              title={pos.locked ? '点击解锁位置' : '锁定位置防止误拖/误删'}
+              className={`px-2 py-1 rounded border text-xs flex items-center gap-1 transition-colors ${
+                pos.locked
+                  ? 'bg-amber-50 border-amber-300 text-amber-700 dark:bg-amber-950/40 dark:border-amber-700 dark:text-amber-300'
+                  : 'border-gray-200 dark:border-border text-gray-600 dark:text-muted-foreground hover:bg-gray-100 dark:hover:bg-secondary'
+              }`}
+            >
+              {pos.locked ? <Lock size={13} /> : <Unlock size={13} />}
+              {pos.locked ? '已锁定' : '锁定'}
             </button>
           </div>
 

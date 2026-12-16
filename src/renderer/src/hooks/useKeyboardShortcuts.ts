@@ -54,20 +54,19 @@ export function useKeyboardShortcuts() {
         return
       }
 
-      if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedPlacedStampId) {
+      if (mod && e.key.toLowerCase() === 'a') {
         e.preventDefault()
-        // 跨页定位选中印章所在页后删除
-        const id = state.selectedPlacedStampId
-        for (const [pageKey, list] of Object.entries(state.pageStamps)) {
-          if (list.some((s) => s.id === id)) {
-            state.removePageStamp(Number(pageKey), id)
-            break
-          }
-        }
+        state.selectAllOnCurrentPage()
         return
       }
 
-      // 方向键微调
+      if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedPlacedStampIds.length > 0) {
+        e.preventDefault()
+        state.removeSelectedStamps()
+        return
+      }
+
+      // 方向键微调（支持多选成组微调，自动跳过锁定印章）
       const step = e.shiftKey ? STEP_FAST : STEP
       const deltas: Record<string, [number, number]> = {
         ArrowLeft: [-step, 0],
@@ -76,7 +75,7 @@ export function useKeyboardShortcuts() {
         ArrowDown: [0, step],
       }
       const delta = deltas[e.key]
-      if (delta && state.selectedPlacedStampId) {
+      if (delta && state.selectedPlacedStampIds.length > 0) {
         e.preventDefault()
         state.nudgeSelectedStamp(delta[0], delta[1])
       }

@@ -13,15 +13,19 @@
 import { nativeImage } from 'electron'
 import fs from 'fs'
 import path from 'path'
-import { PDFDocument, PDFImage, PDFPage, degrees } from 'pdf-lib'
+import { PDFDocument, PDFImage, PDFPage, BlendMode, degrees } from 'pdf-lib'
 // 【FEAT-01/16】复用 src/core 纯函数：骑缝章区间解析、旋转中心数学（单测共用）
 import { resolveCrossPageIndices } from '../../core/pdfMath'
 import type { CrossPageRangeInput } from '../../core/pdfMath'
 // 【FEAT-12/13】扁平化与水印类型
-import type { WatermarkConfig, FlattenPage } from '../../types'
+import type { WatermarkConfig, FlattenPage, PdfPageOp, ImageToPdfMode, BatchSecurityOptions, StampBlendMode } from '../../types'
 // 【FEAT-08/09】复用输出策略纯函数：文件名模板 / 冲突策略
 import { buildOutputPath, resolveConflictPath } from '../../core/batchOutput'
 import type { BatchOutputOptions } from '../../core/batchOutput'
+// 【FEAT-20】页序变换纯函数
+import { applyPageOps, rotatePageAngle } from '../../core/pageOrder'
+// 【FEAT-17】批量流水线内的数字签名
+import * as signatureService from './signatureService'
 
 /** 普通印章绘制项 */
 export interface StampDrawItem {
@@ -34,6 +38,8 @@ export interface StampDrawItem {
     rotation: number
     pageIndex: number
     opacity?: number
+    /** 【FEAT-25】正片叠底混合模式 */
+    blendMode?: StampBlendMode
   }
 }
 
@@ -51,6 +57,8 @@ export interface CrossPageDrawItem {
   startPage?: number
   /** 自定义结束页（0 基，闭区间） */
   endPage?: number
+  /** 【FEAT-25】正片叠底混合模式 */
+  blendMode?: StampBlendMode
 }
 
 /** 加载后的图片描述 */
@@ -384,7 +392,11 @@ async function applyCrossPageStamps(
       )
 
       const pdfImage = await ctx.pdfDoc.embedPng(slice.png)
-      page.drawImage(pdfImage, { ...drawParams, opacity })
+      page.drawImage(pdfImage, {
+        ...drawParams,
+        opacity,
+        ...(cps.blendMode === 'multiply' ? { blendMode: BlendMode.Multiply } : {}),
+      })
     }
   }
 }
@@ -416,6 +428,8 @@ async function applyStamps(ctx: PdfWorkContext, pages: ReturnType<PDFDocument['g
       ...params,
       // 【BUG-11】透明度预览与导出一致
       opacity: stamp.position.opacity ?? 1,
+      // 【FEAT-25】正片叠底真实印泥融合（红章透黑字）
+      ...(stamp.position.blendMode === 'multiply' ? { blendMode: BlendMode.Multiply } : {}),
     })
   }
 }
@@ -490,7 +504,20 @@ export async function stampPdfFile(
 ): Promise<Uint8Array> {
   const { readFile } = await import('fs/promises')
   const buffer = await readFile(filePath)
-  const pdfDoc = await loadPdfDocument(buffer)
+  return stampPdfBytes(buffer, stamps, crossPageStamps, watermark)
+}
+
+/**
+ * 【FEAT-20】直接对内存中的 PDF 字节盖章。
+ * 页面被删改 / 合并后的工作流走这里，避免为读源文件而写临时文件。
+ */
+export async function stampPdfBytes(
+  buffer: Uint8Array,
+  stamps: StampDrawItem[],
+  crossPageStamps: CrossPageDrawItem[] = [],
+  watermark?: WatermarkConfig
+): Promise<Uint8Array> {
+  const pdfDoc = await loadPdfDocument(Buffer.from(buffer))
   const ctx: PdfWorkContext = { pdfDoc, imageCache: new Map() }
   const pages = pdfDoc.getPages()
 
@@ -526,6 +553,175 @@ export async function createFlattenedPdf(
     pdfPage.drawImage(image, { x: 0, y: 0, width: widthPt, height: heightPt })
   }
   return pdfDoc.save()
+}
+
+/**
+ * 【FEAT-20】按页序重建 PDF：支持删页 / 旋转 / 调序。
+ *
+ * 基于 pdf-lib `copyPages` 以新页序生成新文档，并对目标页累加旋转
+ * （`page.setRotation(degrees((orig + delta) % 360))`）。返回新字节流，
+ * 不破坏磁盘上的源文件（内存态工作流）。
+ *
+ * @param buffer 源 PDF 字节
+ * @param ops 页面操作列表（delete / rotate / move / reorder）
+ */
+export async function transformPdfPages(buffer: Uint8Array, ops: PdfPageOp[]): Promise<Uint8Array> {
+  if (!Array.isArray(ops) || ops.length === 0) return new Uint8Array(buffer)
+  const srcDoc = await loadPdfDocument(Buffer.from(buffer))
+  const srcCount = srcDoc.getPageCount()
+  if (srcCount === 0) throw new Error('PDF 没有可处理的页面')
+
+  // 页序变换：order[i] = 新文档第 i 页对应的旧页码
+  const order = applyPageOps(srcCount, ops)
+  if (order.length === 0) throw new Error('页面操作后没有剩余页面')
+
+  // 累计每页的旋转增量（多次 rotate 叠加）
+  const rotationDelta = new Map<number, number>()
+  for (const op of ops) {
+    if (op.type !== 'rotate') continue
+    if (!Number.isFinite(op.delta) || op.delta === 0) continue
+    const idx = Math.round(op.pageIndex)
+    if (idx < 0 || idx >= srcCount) continue
+    rotationDelta.set(idx, (rotationDelta.get(idx) || 0) + op.delta)
+  }
+
+  const outDoc = await PDFDocument.create()
+  const copied = await outDoc.copyPages(srcDoc, order)
+  copied.forEach((page, newIndex) => {
+    outDoc.addPage(page)
+    const oldIndex = order[newIndex]
+    const delta = rotationDelta.get(oldIndex) || 0
+    if (delta !== 0) {
+      // copyPages 会保留源页 /Rotate，因此以源页角度为基准累加
+      const originAngle = page.getRotation().angle
+      page.setRotation(degrees(rotatePageAngle(originAngle, delta)))
+    }
+  })
+
+  return outDoc.save()
+}
+
+/**
+ * 【FEAT-20】按序合并多个 PDF，返回字节流与总页数。
+ * 单个文件损坏 / 加密时抛出带文件名的中文错误，便于用户定位。
+ */
+export async function mergePdfFiles(
+  sources: Array<{ filePath: string; buffer: Uint8Array }>
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  if (sources.length === 0) throw new Error('没有可合并的 PDF 文件')
+  const outDoc = await PDFDocument.create()
+  let total = 0
+
+  for (const source of sources) {
+    const name = path.basename(source.filePath)
+    let doc: PDFDocument
+    try {
+      doc = await loadPdfDocument(Buffer.from(source.buffer))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '未知错误'
+      throw new Error(`合并失败：文件「${name}」${message}`)
+    }
+    const indices = doc.getPageIndices()
+    if (indices.length === 0) continue
+    const copied = await outDoc.copyPages(doc, indices)
+    for (const page of copied) outDoc.addPage(page)
+    total += indices.length
+  }
+
+  if (total === 0) throw new Error('合并失败：所选文件均没有页面')
+  const bytes = await outDoc.save()
+  return { bytes, pageCount: total }
+}
+
+/** A4 尺寸（pt） */
+const A4_WIDTH_PT = 595.28
+const A4_HEIGHT_PT = 841.89
+/** 图片转 PDF 时的页边距（pt，约 8.5mm） */
+const IMAGE_PAGE_MARGIN_PT = 24
+
+/**
+ * 【FEAT-21】把图片文件按指定排版模式转为单份 PDF。
+ *
+ * - a4-fit（默认）：标准 A4 页面（宽高比 > 1 自动横向），保留页边距居中缩放，
+ *   保证物理 mm 印章尺寸与打印一致；
+ * - image-size：按 96 DPI 把像素尺寸换算为点（px * 72 / 96）建立贴合页面。
+ *
+ * 非 PNG/JPG（WebP / BMP / GIF）走 Electron `nativeImage` 转 PNG，零原生编译依赖。
+ */
+export async function convertImagesToPdf(
+  filePaths: string[],
+  mode: ImageToPdfMode = 'a4-fit'
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  if (filePaths.length === 0) throw new Error('没有可转换的图片')
+  const { readFile } = await import('fs/promises')
+  const pdfDoc = await PDFDocument.create()
+
+  for (const filePath of filePaths) {
+    const name = path.basename(filePath)
+    let raw: Buffer
+    try {
+      raw = await readFile(filePath)
+    } catch {
+      throw new Error(`图片读取失败：${name}`)
+    }
+
+    let bytes = raw
+    let png = isPng(raw)
+    let jpeg = isJpeg(raw)
+    let width = 0
+    let height = 0
+
+    if (png || jpeg) {
+      const probed = probeImage(raw)
+      width = probed.width
+      height = probed.height
+    } else {
+      // WebP / BMP / GIF：统一走 nativeImage 转 PNG（纯 JS + Electron 内置）
+      const nativeImg = nativeImage.createFromBuffer(raw)
+      if (nativeImg.isEmpty()) throw new Error(`不支持的图片格式：${name}`)
+      bytes = nativeImg.toPNG()
+      if (!bytes || bytes.length === 0) throw new Error(`图片转换失败：${name}`)
+      const size = nativeImg.getSize()
+      width = size.width
+      height = size.height
+      png = true
+      jpeg = false
+    }
+
+    if (width <= 0 || height <= 0) throw new Error(`图片尺寸无效：${name}`)
+
+    const image = jpeg ? await pdfDoc.embedJpg(bytes) : await pdfDoc.embedPng(bytes)
+
+    if (mode === 'image-size') {
+      // 96 DPI 屏幕像素 → PDF 点（1in = 96px = 72pt）
+      const widthPt = (width * 72) / 96
+      const heightPt = (height * 72) / 96
+      const page = pdfDoc.addPage([widthPt, heightPt])
+      page.drawImage(image, { x: 0, y: 0, width: widthPt, height: heightPt })
+      continue
+    }
+
+    // a4-fit：横图用横向 A4
+    const landscape = width / height > 1
+    const pageW = landscape ? A4_HEIGHT_PT : A4_WIDTH_PT
+    const pageH = landscape ? A4_WIDTH_PT : A4_HEIGHT_PT
+    const availW = pageW - IMAGE_PAGE_MARGIN_PT * 2
+    const availH = pageH - IMAGE_PAGE_MARGIN_PT * 2
+    const scale = Math.min(availW / width, availH / height)
+    const drawW = width * scale
+    const drawH = height * scale
+    const page = pdfDoc.addPage([pageW, pageH])
+    page.drawImage(image, {
+      x: (pageW - drawW) / 2,
+      y: (pageH - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    })
+  }
+
+  const pageCount = pdfDoc.getPageCount()
+  if (pageCount === 0) throw new Error('图片转 PDF 失败：没有可用的图片')
+  return { bytes: await pdfDoc.save(), pageCount }
 }
 
 /**
@@ -572,9 +768,11 @@ export interface BatchProcessOptions {
   concurrency?: number
   /** 【FEAT-09】查询是否已取消的回调 */
   isCancelled?: () => boolean
+  /** 【FEAT-17】安全导出选项（扁平化需渲染进程主导；此处仅处理 P12 签名） */
+  security?: BatchSecurityOptions
 }
 
-/** 批量单项结果（含 FEAT-09 耗时与页数，以及跳过/取消标记） */
+/** 批量单项结果（含 FEAT-09 耗时与页数，以及跳过/取消标记，FEAT-17 安全标记） */
 export interface BatchOneResult {
   taskId: string
   success: boolean
@@ -584,6 +782,10 @@ export interface BatchOneResult {
   pageCount?: number
   skipped?: boolean
   cancelled?: boolean
+  /** 【FEAT-17】是否已扁平化 */
+  flattened?: boolean
+  /** 【FEAT-17】是否已数字签名 */
+  signed?: boolean
 }
 
 /** 【FEAT-09】模块级取消标志：由 IPC cancel-batch 置位 */
@@ -613,7 +815,8 @@ function ensureNonSourcePath(outputPath: string, sourcePath: string): string {
 async function runOneBatchTask(
   task: BatchParamsEnhanced,
   report: (taskId: string, progress: number, status: 'processing' | 'completed' | 'failed', extra?: { outputPath?: string; error?: string }) => void,
-  reservedPaths: Set<string>
+  reservedPaths: Set<string>,
+  security?: BatchSecurityOptions
 ): Promise<BatchOneResult> {
   const start = Date.now()
   try {
@@ -660,12 +863,34 @@ async function runOneBatchTask(
     if (task.watermark) await applyWatermark(ctx, pages, task.watermark)
 
     const pdfBytes = await pdfDoc.save()
+
+    // 【FEAT-17】纯盖章 + P12 签名：在 save() 之后、落盘之前完成，
+    // 避免把大 Buffer 再跨进程往返。密码仅存在于本次调用参数内。
+    let outBytes: Uint8Array = pdfBytes
+    let signed = false
+    if (security?.signEnabled && security.certPath) {
+      outBytes = await signatureService.signPdf({
+        pdfBytes,
+        certPath: security.certPath,
+        password: security.certPassword || '',
+      })
+      signed = true
+    }
+
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
-    await fs.promises.writeFile(outputPath, pdfBytes)
+    await fs.promises.writeFile(outputPath, outBytes)
 
     const durationMs = Date.now() - start
     report(task.taskId, 100, 'completed', { outputPath })
-    return { taskId: task.taskId, success: true, outputPath, durationMs, pageCount }
+    return {
+      taskId: task.taskId,
+      success: true,
+      outputPath,
+      durationMs,
+      pageCount,
+      flattened: false,
+      signed,
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : '未知错误'
     report(task.taskId, 0, 'failed', { error: message })
@@ -727,7 +952,7 @@ export async function batchProcess(
         }
         return
       }
-      const result = await runOneBatchTask(task, report, reservedPaths)
+      const result = await runOneBatchTask(task, report, reservedPaths, options.security)
       results.push(result)
     }
   }
@@ -739,4 +964,65 @@ export async function batchProcess(
   const order = new Map(tasks.map((t, i) => [t.taskId, i]))
   results.sort((a, b) => (order.get(a.taskId) ?? 0) - (order.get(b.taskId) ?? 0))
   return results
+}
+
+/**
+ * 【FEAT-30】从 PDF 字节流中按 0-based 页索引数组提取页面为新 PDF
+ */
+export async function extractPdfPages(
+  pdfBytes: Uint8Array,
+  pageIndices: number[]
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  const srcDoc = await loadPdfDocument(Buffer.from(pdfBytes))
+  const total = srcDoc.getPageCount()
+  const valid = pageIndices.filter((i) => i >= 0 && i < total)
+  if (valid.length === 0) {
+    throw new Error('未选择有效的页面进行提取')
+  }
+  const outDoc = await PDFDocument.create()
+  const copied = await outDoc.copyPages(srcDoc, valid)
+  for (const p of copied) outDoc.addPage(p)
+  const bytes = await outDoc.save()
+  return { bytes: new Uint8Array(bytes), pageCount: valid.length }
+}
+
+/**
+ * 【FEAT-30】按页码分组批量拆分 PDF 到指定目录
+ */
+export async function splitPdfToDir(
+  pdfBytes: Uint8Array,
+  chunks: number[][],
+  outputDir: string,
+  baseName: string
+): Promise<string[]> {
+  if (!chunks || chunks.length === 0) {
+    throw new Error('拆分计划为空')
+  }
+  const srcDoc = await loadPdfDocument(Buffer.from(pdfBytes))
+  const total = srcDoc.getPageCount()
+  await fs.promises.mkdir(outputDir, { recursive: true })
+  const cleanBase = (baseName || 'document').replace(/\.pdf$/i, '')
+  const outputs: string[] = []
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const valid = chunks[idx].filter((i) => i >= 0 && i < total)
+    if (valid.length === 0) continue
+    const outDoc = await PDFDocument.create()
+    const copied = await outDoc.copyPages(srcDoc, valid)
+    for (const p of copied) outDoc.addPage(p)
+    const bytes = await outDoc.save()
+    const firstP = valid[0] + 1
+    const lastP = valid[valid.length - 1] + 1
+    const suffix = firstP === lastP ? `p${firstP}` : `p${firstP}-${lastP}`
+    const target = resolveConflictPath(
+      path.join(outputDir, `${cleanBase}_拆分${idx + 1}_${suffix}.pdf`),
+      'rename',
+      (p) => fs.existsSync(p)
+    )
+    if (target) {
+      await fs.promises.writeFile(target, bytes)
+      outputs.push(target)
+    }
+  }
+  return outputs
 }

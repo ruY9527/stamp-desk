@@ -10,7 +10,7 @@
 import { app } from 'electron'
 import fs from 'fs/promises'
 import path from 'path'
-import type { StampConfig, StampTemplate, StampBundle, WatchConfig } from '../../types'
+import type { StampConfig, StampTemplate, StampBundle, WatchConfig, WatchRule, AppPrefs } from '../../types'
 
 /** templateId 白名单：仅字母、数字、下划线、连字符 */
 const TEMPLATE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/
@@ -191,5 +191,103 @@ export async function clearWatchConfig(): Promise<void> {
     await fs.unlink(getWatchConfigPath())
   } catch {
     // 文件不存在时忽略
+  }
+}
+
+/** 【FEAT-22】多规则配置文件路径 */
+function getWatchRulesPath(): string {
+  return path.join(app.getPath('userData'), 'watch-rules.json')
+}
+
+/**
+ * 【FEAT-22】读取热文件夹规则数组。
+ * 文件不存在 / 解析失败返回空数组，由调用方决定是否从旧配置迁移。
+ */
+export async function loadWatchRules(): Promise<WatchRule[]> {
+  try {
+    const content = await fs.readFile(getWatchRulesPath(), 'utf-8')
+    const parsed = JSON.parse(content)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (r): r is WatchRule =>
+        !!r && typeof r.id === 'string' && typeof r.watchDir === 'string' && typeof r.templateId === 'string'
+    )
+  } catch {
+    return []
+  }
+}
+
+/** 【FEAT-22】保存热文件夹规则数组 */
+export async function saveWatchRules(rules: WatchRule[]): Promise<boolean> {
+  try {
+    await fs.writeFile(getWatchRulesPath(), JSON.stringify(rules, null, 2), 'utf-8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 【FEAT-22】应用偏好文件路径（托盘常驻等） */
+function getAppPrefsPath(): string {
+  return path.join(app.getPath('userData'), 'app-prefs.json')
+}
+
+/** 【FEAT-22】读取应用偏好，缺失字段用默认值兜底（向后兼容旧版本无此文件） */
+export async function loadAppPrefs(): Promise<AppPrefs> {
+  const fallback: AppPrefs = { minimizeToTray: false, trayPrompted: false, openAtLogin: false }
+  try {
+    const content = await fs.readFile(getAppPrefsPath(), 'utf-8')
+    const parsed = JSON.parse(content) as Partial<AppPrefs>
+    return {
+      minimizeToTray: parsed.minimizeToTray === true,
+      trayPrompted: parsed.trayPrompted === true,
+      openAtLogin: parsed.openAtLogin === true,
+    }
+  } catch {
+    return fallback
+  }
+}
+
+/** 【FEAT-22/33】保存应用偏好（增量合并） */
+export async function saveAppPrefs(patch: Partial<AppPrefs>): Promise<AppPrefs> {
+  const current = await loadAppPrefs()
+  const next: AppPrefs = {
+    minimizeToTray: patch.minimizeToTray ?? current.minimizeToTray,
+    trayPrompted: patch.trayPrompted ?? current.trayPrompted,
+    openAtLogin: patch.openAtLogin ?? current.openAtLogin,
+  }
+  try {
+    await fs.writeFile(getAppPrefsPath(), JSON.stringify(next, null, 2), 'utf-8')
+  } catch {
+    // 写失败仍返回内存态，避免阻断 UI
+  }
+  return next
+}
+
+/** 【FEAT-28】批量文件名自动路由规则路径 */
+function getRoutingRulesPath(): string {
+  return path.join(app.getPath('userData'), 'batch-routing-rules.json')
+}
+
+/** 【FEAT-28】读取批量路由规则 */
+export async function loadRoutingRules(): Promise<import('../../core/batchRouter').BatchRoutingRule[]> {
+  try {
+    const content = await fs.readFile(getRoutingRulesPath(), 'utf-8')
+    const parsed = JSON.parse(content)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+/** 【FEAT-28】保存批量路由规则 */
+export async function saveRoutingRules(
+  rules: import('../../core/batchRouter').BatchRoutingRule[]
+): Promise<boolean> {
+  try {
+    await fs.writeFile(getRoutingRulesPath(), JSON.stringify(rules, null, 2), 'utf-8')
+    return true
+  } catch {
+    return false
   }
 }

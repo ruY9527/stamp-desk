@@ -44,6 +44,7 @@ import { ShortcutsModal } from './ShortcutsModal'
 import { TextStampModal } from './TextStampModal'
 import { VerifyPdfModal } from './VerifyPdfModal'
 import { useTheme } from '../hooks/useTheme'
+import { useI18n } from '../hooks/useI18n'
 import type { ThemeMode } from '../hooks/useTheme'
 import type {
   StampPosition,
@@ -185,8 +186,7 @@ export function Toolbar() {
   const zoom = useStampStore((s) => s.zoom)
   const setCurrentPage = useStampStore((s) => s.setCurrentPage)
   const setZoom = useStampStore((s) => s.setZoom)
-  const setPdfFile = useStampStore((s) => s.setPdfFile)
-  const setPdfBuffer = useStampStore((s) => s.setPdfBuffer)
+  const openDocumentTab = useStampStore((s) => s.openDocumentTab)
   const resetWorkspace = useStampStore((s) => s.resetWorkspace)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
   const previewViewport = useStampStore((s) => s.previewViewport)
@@ -203,6 +203,8 @@ export function Toolbar() {
   const [showExportOptions, setShowExportOptions] = useState(false)
   // 【FEAT-15】暗黑模式 + 快捷键速查
   const { mode: themeMode, setMode: setThemeMode } = useTheme()
+  // 【FEAT-40】客户端多语言
+  const { t, toggle: toggleLang } = useI18n()
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showThemeMenu, setShowThemeMenu] = useState(false)
   // 【FEAT-23】签章台账弹窗
@@ -275,22 +277,26 @@ export function Toolbar() {
     setPageInput('')
   }
 
-  /** 选择PDF文件：使用主进程返回的真实 fileSize（BUG-12） */
+  /** 选择PDF文件：使用主进程返回的真实 fileSize（BUG-12），【FEAT-37】多选直接打开为多标签页 */
   const handleSelectPdf = async () => {
     const filePaths = await window.electronAPI.selectPdf()
     if (filePaths && filePaths.length > 0) {
-      try {
-        const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(filePaths[0])
-        setPdfBuffer(buffer)
-        setPdfFile({
-          filePath: filePaths[0],
-          fileName: filePaths[0].split(/[/\\]/).pop() || 'document.pdf',
-          pageCount,
-          fileSize,
-        })
-      } catch (err) {
-        console.error('读取PDF失败:', err)
-        toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
+      for (const fp of filePaths) {
+        try {
+          const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(fp)
+          openDocumentTab(
+            {
+              filePath: fp,
+              fileName: fp.split(/[/\\]/).pop() || 'document.pdf',
+              pageCount,
+              fileSize,
+            },
+            buffer
+          )
+        } catch (err) {
+          console.error('读取PDF失败:', err)
+          toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
+        }
       }
     }
   }
@@ -590,6 +596,14 @@ export function Toolbar() {
           title="核验 PDF 数字签名与本机台账"
         >
           <ShieldCheck size={15} />
+        </button>
+        {/* 【FEAT-40】客户端语言切换（中 / EN） */}
+        <button
+          onClick={toggleLang}
+          className="px-2 py-1 text-xs font-medium border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
+          title="切换界面语言 / Switch Language"
+        >
+          {t('toolbar.langSwitch')}
         </button>
         {/* 【FEAT-33】检查更新 */}
         <button

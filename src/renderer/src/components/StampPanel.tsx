@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useState } from 'react'
-import { Pencil, Scissors, Download, Upload, Sparkles, Search, X, CalendarDays, PenLine, Star } from 'lucide-react'
+import { Pencil, Scissors, Download, Upload, Sparkles, Search, X, CalendarDays, PenLine, Star, Lock, Unlock } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType } from '../utils/file'
 import { clamp } from '../utils/coordinate'
@@ -15,8 +15,10 @@ import { StampGeneratorModal } from './StampGeneratorModal'
 import { DateStampModal } from './DateStampModal'
 import type { DynamicStampPlacePayload } from './DateStampModal'
 import { SignaturePadModal } from './SignaturePadModal'
+import { PinLockModal } from './PinLockModal'
 import { WatermarkPanel } from './WatermarkPanel'
 import { dynamicStampBadge } from '../../../core/dynamicStamp'
+import { isStampPinProtected } from '../../../core/stampPin'
 import type { StampConfig, CrossPageStampConfig } from '@shared/index'
 
 /** 【FEAT-07】预设分类筛选标签 */
@@ -66,6 +68,9 @@ export function StampPanel() {
   const pdfFile = useStampStore((s) => s.pdfFile)
   const placeStamp = useStampStore((s) => s.placeStamp)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
+  const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
+  const unlockStamp = useStampStore((s) => s.unlockStamp)
+  const lockStamp = useStampStore((s) => s.lockStamp)
 
   const [activeTab, setActiveTab] = useState<'stamps' | 'templates' | 'crosspage' | 'watermark'>('stamps')
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null)
@@ -81,6 +86,8 @@ export function StampPanel() {
   // 【FEAT-13】日期章 / 手写签名弹窗
   const [showDateStamp, setShowDateStamp] = useState(false)
   const [showSignaturePad, setShowSignaturePad] = useState(false)
+  // 【FEAT-35】PIN 锁弹窗状态
+  const [pinModal, setPinModal] = useState<{ mode: 'unlock' | 'configure'; stamp: StampConfig } | null>(null)
 
   // 查看的模板若被删除，安全退出详情页（不在 render 期直接 setState）
   useEffect(() => {
@@ -438,12 +445,20 @@ export function StampPanel() {
                   const cat = c.category || '未分类'
                   return cat === categoryFilter || (categoryFilter === '未分类' && !c.category)
                 })
-                .map((config) => (
+                .map((config) => {
+                  const pinProtected = isStampPinProtected(config)
+                  const isUnlocked = unlockedStampIds.includes(config.id)
+                  const isLocked = pinProtected && !isUnlocked
+                  return (
                   <div
                     key={config.id}
-                    onClick={() =>
+                    onClick={() => {
+                      if (isLocked) {
+                        setPinModal({ mode: 'unlock', stamp: config })
+                        return
+                      }
                       selectStamp(selectedStampId === config.id ? null : config.id)
-                    }
+                    }}
                     className={`relative p-2 border rounded-lg cursor-pointer transition-all group ${
                       selectedStampId === config.id
                         ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-200'
@@ -478,6 +493,19 @@ export function StampPanel() {
                         {dynamicStampBadge(config.dynamicSpec)}
                       </span>
                     )}
+                    {/* 【FEAT-35】PIN 保护徽标 */}
+                    {pinProtected && (
+                      <span
+                        className={`absolute bottom-1 right-1 p-0.5 rounded border ${
+                          isLocked
+                            ? 'bg-amber-100 text-amber-700 border-amber-200'
+                            : 'bg-emerald-50 text-emerald-600 border-emerald-200'
+                        }`}
+                        title={isLocked ? '已锁定，点击使用前需输入 PIN' : '当前会话已解锁'}
+                      >
+                        {isLocked ? <Lock size={10} /> : <Unlock size={10} />}
+                      </span>
+                    )}
                     {/* 【FEAT-07】分类标签 */}
                     <button
                       onClick={(e) => {
@@ -489,8 +517,23 @@ export function StampPanel() {
                     >
                       {config.category || '未分类'}
                     </button>
-                    {/* 操作按钮组：重命名 / 抠图 / 删除 */}
+                    {/* 操作按钮组：PIN锁 / 重命名 / 抠图 / 删除 */}
                     <div className="absolute top-1 right-1 flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (pinProtected && isUnlocked) {
+                            lockStamp(config.id)
+                            toast.info(`已重新锁定：${config.name}`)
+                          } else {
+                            setPinModal({ mode: 'configure', stamp: config })
+                          }
+                        }}
+                        className="w-5 h-5 bg-white text-amber-600 rounded-full text-xs flex items-center justify-center shadow"
+                        title={pinProtected && isUnlocked ? '重新锁定' : '设置/管理 PIN 锁'}
+                      >
+                        {pinProtected && isUnlocked ? <Unlock size={11} /> : <Lock size={11} />}
+                      </button>
                       <button onClick={(e) => { e.stopPropagation(); handleStartRenameStamp(config) }} className="w-5 h-5 bg-white text-blue-500 rounded-full text-xs flex items-center justify-center shadow" title="重命名">
                         <Pencil size={11} />
                       </button>
@@ -519,7 +562,8 @@ export function StampPanel() {
                       </button>
                     </div>
                   </div>
-                ))}
+                  )
+                })}
             </div>
 
             {stampConfigs.length === 0 && (
@@ -910,6 +954,29 @@ export function StampPanel() {
         <DateStampModal onClose={() => setShowDateStamp(false)} onPlace={handleDateStampPlace} />
       )}
       {showSignaturePad && <SignaturePadModal onClose={() => setShowSignaturePad(false)} />}
+      {/* 【FEAT-35】印章 PIN 锁弹窗 */}
+      {pinModal && (
+        <PinLockModal
+          mode={pinModal.mode}
+          stamp={pinModal.stamp}
+          onClose={() => setPinModal(null)}
+          onUnlocked={(stampId) => {
+            unlockStamp(stampId)
+            selectStamp(stampId)
+            toast.success(`已解锁：${pinModal.stamp.name}`)
+          }}
+          onUpdatePin={(stampId, patch) => {
+            updateStampConfig(stampId, patch)
+            if (patch.pinHash) {
+              lockStamp(stampId)
+              toast.success('已设置印章 PIN 锁')
+            } else {
+              unlockStamp(stampId)
+              toast.info('已移除印章 PIN 锁')
+            }
+          }}
+        />
+      )}
     </div>
   )
 }

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react'
 import { FileText, Clock, RotateCcw, Trash2, X } from 'lucide-react'
 import { useStampStore } from './stores/useStampStore'
 import { Toolbar } from './components/Toolbar'
+import { TabBar } from './components/TabBar'
 import { PdfPreview } from './components/PdfPreview'
 import { StampPanel } from './components/StampPanel'
 import { BatchPanel } from './components/BatchPanel'
@@ -15,6 +16,7 @@ import { ConfirmDialogContainer, confirmDialog } from './components/ConfirmDialo
 import { PropertyBar } from './components/PropertyBar'
 import { PageThumbnails } from './components/PageThumbnails'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
+import { setAppLocale } from './hooks/useI18n'
 import { openImagesAsPdf } from './utils/pageOps'
 import type { RecentFileItem, WorkspaceDraft } from '@shared/index'
 
@@ -56,6 +58,9 @@ export default function App() {
     })
     // 【FEAT-33】加载最近打开列表与上次未导出草稿
     window.electronAPI.listRecentFiles().then((list) => setRecentFiles(list || []))
+    window.electronAPI.getTraySetting().then((prefs) => {
+      if (prefs?.locale) setAppLocale(prefs.locale, false)
+    })
     window.electronAPI.loadDraft().then((draft) => {
       if (draft) setPendingDraft(draft)
     })
@@ -96,13 +101,15 @@ export default function App() {
     try {
       const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(filePath)
       const resolvedName = fileName || filePath.split(/[/\\]/).pop() || 'document.pdf'
-      useStampStore.getState().setPdfBuffer(buffer)
-      useStampStore.getState().setPdfFile({
-        filePath,
-        fileName: resolvedName,
-        pageCount,
-        fileSize, // BUG-12：使用真实字节数而非硬编码 0
-      })
+      useStampStore.getState().openDocumentTab(
+        {
+          filePath,
+          fileName: resolvedName,
+          pageCount,
+          fileSize, // BUG-12：使用真实字节数而非硬编码 0
+        },
+        buffer
+      )
       const updated = await window.electronAPI.addRecentFile({
         filePath,
         fileName: resolvedName,
@@ -189,6 +196,9 @@ export default function App() {
     >
       {/* 顶部工具栏 */}
       <Toolbar />
+
+      {/* 【FEAT-37/38】多标签页与跨文档布局复制栏 */}
+      <TabBar onOpenNewPdf={openPdfFile} />
 
       {/* 【FEAT-33】未导出草稿自动恢复提示横幅 */}
       {pendingDraft && !pdfFile && (

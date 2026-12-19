@@ -88,6 +88,10 @@ export interface StampConfig {
   dynamicSpec?: DynamicStampSpec
   /** 【FEAT-18】最近一次渲染时间戳（主进程无 Canvas 时使用该缓存图） */
   renderedAt?: number
+  /** 【FEAT-35】印章使用权限 PIN 加盐哈希（不存明文） */
+  pinHash?: string
+  /** 【FEAT-35】印章使用权限 PIN 随机盐值 */
+  pinSalt?: string
 }
 
 /** PDF 文件信息 */
@@ -600,6 +604,8 @@ export interface AppPrefs {
   trayPrompted?: boolean
   /** 【FEAT-33】开机自动启动（静默缩到托盘） */
   openAtLogin?: boolean
+  /** 【FEAT-40】客户端界面语言 */
+  locale?: 'zh-CN' | 'en-US'
 }
 
 /** 【FEAT-33】最近打开的 PDF 文档 */

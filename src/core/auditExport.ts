@@ -11,7 +11,7 @@
  */
 
 /** 台账来源 */
-export type AuditSource = 'single' | 'batch' | 'watch'
+export type AuditSource = 'single' | 'batch' | 'watch' | 'cli'
 
 /** 单条签章记录 */
 export interface AuditRecord {
@@ -70,7 +70,7 @@ export function isValidAuditRecord(value: unknown): value is AuditRecord {
   return (
     typeof r.id === 'string' &&
     typeof r.timestamp === 'number' &&
-    (r.source === 'single' || r.source === 'batch' || r.source === 'watch') &&
+    (r.source === 'single' || r.source === 'batch' || r.source === 'watch' || r.source === 'cli') &&
     typeof r.outputPath === 'string' &&
     (r.status === 'success' || r.status === 'failed')
   )
@@ -139,6 +139,7 @@ export const AUDIT_SOURCE_LABELS: Record<AuditSource, string> = {
   single: '单文件',
   batch: '批量',
   watch: '热文件夹',
+  cli: '命令行 CLI',
 }
 
 /** 布尔值 → 是/否 */

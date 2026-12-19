@@ -8,6 +8,7 @@ import * as pdfjsLib from 'pdfjs-dist'
 import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
 import { TextStampModal } from './TextStampModal'
+import { PdfPasswordModal } from './PdfPasswordModal'
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { resolveCrossPageIndices } from '../../../core/pdfMath'
@@ -40,6 +41,8 @@ export function PdfPreview() {
   const watermark = useStampStore((s) => s.watermark)
   const setPreviewViewport = useStampStore((s) => s.setPreviewViewport)
   const setZoom = useStampStore((s) => s.setZoom)
+  const pdfPassword = useStampStore((s) => s.pdfPassword)
+  const setPdfPassword = useStampStore((s) => s.setPdfPassword)
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
   // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
@@ -51,24 +54,45 @@ export function PdfPreview() {
   const marqueeMovedRef = useRef(false)
   // 【FEAT-26】双击画布自由文字章时的二次编辑对象
   const [editingTextConfig, setEditingTextConfig] = useState<StampConfig | null>(null)
+  // 【FEAT-36】受保护 PDF 密码输入弹窗状态
+  const [passwordPrompt, setPasswordPrompt] = useState<{ open: boolean; incorrect: boolean }>({
+    open: false,
+    incorrect: false,
+  })
 
   // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态），传副本防 Worker detach
   useEffect(() => {
     if (!pdfBuffer) return
     let cancelled = false
     setPdfDoc(null)
-    const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer.slice(0) })
+    setPasswordPrompt({ open: false, incorrect: false })
+    const loadingTask = pdfjsLib.getDocument({
+      data: pdfBuffer.slice(0),
+      password: pdfPassword || undefined,
+    })
     loadingTask.promise
       .then((doc) => {
-        if (!cancelled) setPdfDoc(doc)
-        else void doc.destroy()
+        if (!cancelled) {
+          setPdfDoc(doc)
+          setPasswordPrompt({ open: false, incorrect: false })
+        } else {
+          void doc.destroy()
+        }
       })
-      .catch((err) => console.error('加载PDF失败:', err))
+      .catch((err) => {
+        if (cancelled) return
+        const e = err as { name?: string; code?: number }
+        if (e?.name === 'PasswordException') {
+          setPasswordPrompt({ open: true, incorrect: e.code === 2 })
+          return
+        }
+        console.error('加载PDF失败:', err)
+      })
     return () => {
       cancelled = true
       loadingTask.destroy()
     }
-  }, [pdfBuffer])
+  }, [pdfBuffer, pdfPassword])
 
   // 渲染当前页面：BUG-08 切换页码/缩放时取消上一次渲染任务，避免竞态覆盖
   useEffect(() => {
@@ -400,6 +424,19 @@ export function PdfPreview() {
         <TextStampModal
           editingConfig={editingTextConfig}
           onClose={() => setEditingTextConfig(null)}
+        />
+      )}
+
+      {/* 【FEAT-36】受保护 PDF 密码解密弹窗 */}
+      {passwordPrompt.open && (
+        <PdfPasswordModal
+          fileName={pdfFile?.fileName}
+          incorrect={passwordPrompt.incorrect}
+          onSubmit={(pwd) => setPdfPassword(pwd)}
+          onCancel={() => {
+            setPasswordPrompt({ open: false, incorrect: false })
+            setPdfPassword(null)
+          }}
         />
       )}
     </div>

@@ -26,6 +26,37 @@ import { remapStampsAfterPageOps, remapPageRange } from '../../../core/pageOrder
 import type { PdfPageOp } from '../../../core/pageOrder'
 import { alignStamps, distributeStamps } from '../../../core/alignMath'
 import type { AlignMode, DistributeAxis } from '../../../core/alignMath'
+import { findTabByPath, nextActiveTabId, cloneStampForPaste } from '../../../core/docTabs'
+
+/** 【FEAT-37】单个文档标签页快照 */
+export interface DocumentTab {
+  id: string
+  filePath?: string
+  fileName: string
+  pdfFile: PdfFileInfo | null
+  pdfBuffer: ArrayBuffer | null
+  pdfModified: boolean
+  currentPage: number
+  zoom: number
+  currentPageSizePt: PageSizePt
+  pageStamps: Record<number, PageStamp[]>
+  crossPageStamps: CrossPageStampConfig[]
+  watermark: WatermarkConfig
+  past: HistorySnapshot[]
+  future: HistorySnapshot[]
+  editingTemplateId: string | null
+  boundaryHint: string | null
+  /** 【FEAT-36】仅内存会话保留的 PDF 打开密码 */
+  pdfPassword: string | null
+}
+
+/** 【FEAT-38】跨文档布局剪贴板 */
+export interface LayoutClipboard {
+  scope: 'page' | 'all'
+  sourcePage: number
+  pageStamps: PageStamp[]
+  crossPageStamps: CrossPageStampConfig[]
+}
 
 /** 历史栈上限（FEAT-04） */
 const HISTORY_LIMIT = 50
@@ -57,6 +88,17 @@ interface StampState {
   watermark: WatermarkConfig
   /** 【FEAT-20】文档是否已在内存中被删改/合并（导出时优先用 pdfBuffer） */
   pdfModified: boolean
+  /** 【FEAT-36】当前打开文档的内存密码（切换/关闭自动清空） */
+  pdfPassword: string | null
+
+  // === 【FEAT-37】多标签页 ===
+  tabs: DocumentTab[]
+  activeTabId: string | null
+  /** 【FEAT-38】跨文档布局剪贴板 */
+  layoutClipboard: LayoutClipboard | null
+
+  // === 【FEAT-35】PIN 解锁会话 ===
+  unlockedStampIds: string[]
 
   // === 印章相关 ===
   stampConfigs: StampConfig[]
@@ -161,6 +203,19 @@ interface StampState {
   refreshDynamicStampImages: (date?: Date) => void
   /** 【FEAT-19】模板编辑态检出的越界页码数量（UI 提示用） */
   boundaryHint: string | null
+  /** 【FEAT-35】印章 PIN 会话解锁 / 锁定 */
+  unlockStamp: (id: string) => void
+  lockStamp: (id: string) => void
+  lockAllStamps: () => void
+  /** 【FEAT-36】设置当前文档内存密码 */
+  setPdfPassword: (password: string | null) => void
+  /** 【FEAT-37】多标签页操作 */
+  openDocumentTab: (file: PdfFileInfo, buffer: ArrayBuffer) => void
+  switchTab: (tabId: string) => void
+  closeTab: (tabId: string) => void
+  /** 【FEAT-38】跨文档复制 / 粘贴印章布局 */
+  copyLayout: (scope: 'page' | 'all') => number
+  pasteLayout: () => number
   resetWorkspace: () => void
   reset: () => void
 }
@@ -180,6 +235,7 @@ const workspaceState = {
   boundaryHint: null as string | null,
   // 【FEAT-20】重置工作区时清除「文档已修改」标记
   pdfModified: false,
+  pdfPassword: null as string | null,
 }
 
 /** 深拷贝快照（印章布局结构简单，JSON 拷贝足够且零依赖） */
@@ -223,6 +279,33 @@ const initialState = {
   boundaryHint: null as string | null,
   past: [] as HistorySnapshot[],
   future: [] as HistorySnapshot[],
+  tabs: [] as DocumentTab[],
+  activeTabId: null as string | null,
+  layoutClipboard: null as LayoutClipboard | null,
+  unlockedStampIds: [] as string[],
+}
+
+/** 从当前 state 快照出标签对象 */
+function captureTab(state: StampState, id: string): DocumentTab {
+  return {
+    id,
+    filePath: state.pdfFile?.filePath,
+    fileName: state.pdfFile?.fileName || '未命名文档',
+    pdfFile: state.pdfFile,
+    pdfBuffer: state.pdfBuffer,
+    pdfModified: state.pdfModified,
+    currentPage: state.currentPage,
+    zoom: state.zoom,
+    currentPageSizePt: state.currentPageSizePt,
+    pageStamps: state.pageStamps,
+    crossPageStamps: state.crossPageStamps,
+    watermark: state.watermark,
+    past: state.past,
+    future: state.future,
+    editingTemplateId: state.editingTemplateId,
+    boundaryHint: state.boundaryHint,
+    pdfPassword: state.pdfPassword,
+  }
 }
 
 export const useStampStore = create<StampState>((set, get) => ({
@@ -239,7 +322,223 @@ export const useStampStore = create<StampState>((set, get) => ({
       selectedPlacedStampIds: [],
       past: [],
       future: [],
+      pdfPassword: null,
     }),
+
+  setPdfPassword: (password) => set({ pdfPassword: password }),
+
+  unlockStamp: (id) =>
+    set((state) => ({
+      unlockedStampIds: state.unlockedStampIds.includes(id)
+        ? state.unlockedStampIds
+        : [...state.unlockedStampIds, id],
+    })),
+
+  lockStamp: (id) =>
+    set((state) => ({
+      unlockedStampIds: state.unlockedStampIds.filter((x) => x !== id),
+      selectedStampId: state.selectedStampId === id ? null : state.selectedStampId,
+    })),
+
+  lockAllStamps: () => set({ unlockedStampIds: [], selectedStampId: null }),
+
+  openDocumentTab: (file, buffer) =>
+    set((state) => {
+      const currentTabs = state.activeTabId
+        ? state.tabs.map((t) => (t.id === state.activeTabId ? captureTab(state, t.id) : t))
+        : state.pdfFile
+          ? [...state.tabs, captureTab(state, generateId())]
+          : [...state.tabs]
+
+      const existing = findTabByPath(currentTabs, file.filePath)
+      if (existing) {
+        return {
+          tabs: currentTabs,
+          activeTabId: existing.id,
+          pdfFile: existing.pdfFile,
+          pdfBuffer: existing.pdfBuffer,
+          pdfModified: existing.pdfModified,
+          currentPage: existing.currentPage,
+          zoom: existing.zoom,
+          currentPageSizePt: existing.currentPageSizePt,
+          pageStamps: existing.pageStamps,
+          crossPageStamps: existing.crossPageStamps,
+          watermark: existing.watermark,
+          past: existing.past,
+          future: existing.future,
+          editingTemplateId: existing.editingTemplateId,
+          boundaryHint: existing.boundaryHint,
+          pdfPassword: existing.pdfPassword,
+          selectedPlacedStampId: null,
+          selectedPlacedStampIds: [],
+        }
+      }
+
+      const newId = generateId()
+      const newTab: DocumentTab = {
+        id: newId,
+        filePath: file.filePath,
+        fileName: file.fileName,
+        pdfFile: file,
+        pdfBuffer: buffer,
+        pdfModified: false,
+        currentPage: 0,
+        zoom: state.zoom,
+        currentPageSizePt: state.currentPageSizePt,
+        pageStamps: {},
+        crossPageStamps: [],
+        watermark: initialState.watermark,
+        past: [],
+        future: [],
+        editingTemplateId: null,
+        boundaryHint: null,
+        pdfPassword: null,
+      }
+
+      return {
+        tabs: [...currentTabs, newTab],
+        activeTabId: newId,
+        pdfFile: file,
+        pdfBuffer: buffer,
+        pdfModified: false,
+        currentPage: 0,
+        pageStamps: {},
+        crossPageStamps: [],
+        watermark: initialState.watermark,
+        past: [],
+        future: [],
+        editingTemplateId: null,
+        boundaryHint: null,
+        pdfPassword: null,
+        selectedPlacedStampId: null,
+        selectedPlacedStampIds: [],
+      }
+    }),
+
+  switchTab: (tabId) =>
+    set((state) => {
+      if (tabId === state.activeTabId) return {}
+      const synced = state.activeTabId
+        ? state.tabs.map((t) => (t.id === state.activeTabId ? captureTab(state, t.id) : t))
+        : state.tabs
+      const target = synced.find((t) => t.id === tabId)
+      if (!target) return {}
+      return {
+        tabs: synced,
+        activeTabId: target.id,
+        pdfFile: target.pdfFile,
+        pdfBuffer: target.pdfBuffer,
+        pdfModified: target.pdfModified,
+        currentPage: target.currentPage,
+        zoom: target.zoom,
+        currentPageSizePt: target.currentPageSizePt,
+        pageStamps: target.pageStamps,
+        crossPageStamps: target.crossPageStamps,
+        watermark: target.watermark,
+        past: target.past,
+        future: target.future,
+        editingTemplateId: target.editingTemplateId,
+        boundaryHint: target.boundaryHint,
+        pdfPassword: target.pdfPassword,
+        selectedPlacedStampId: null,
+        selectedPlacedStampIds: [],
+      }
+    }),
+
+  closeTab: (tabId) =>
+    set((state) => {
+      const nextId = nextActiveTabId(state.tabs, tabId, state.activeTabId)
+      const remaining = state.tabs.filter((t) => t.id !== tabId)
+      if (!nextId) {
+        return {
+          ...workspaceState,
+          tabs: [],
+          activeTabId: null,
+          past: [],
+          future: [],
+        }
+      }
+      if (tabId !== state.activeTabId) {
+        return { tabs: remaining }
+      }
+      const target = remaining.find((t) => t.id === nextId)
+      if (!target) return { tabs: remaining, activeTabId: null }
+      return {
+        tabs: remaining,
+        activeTabId: target.id,
+        pdfFile: target.pdfFile,
+        pdfBuffer: target.pdfBuffer,
+        pdfModified: target.pdfModified,
+        currentPage: target.currentPage,
+        zoom: target.zoom,
+        currentPageSizePt: target.currentPageSizePt,
+        pageStamps: target.pageStamps,
+        crossPageStamps: target.crossPageStamps,
+        watermark: target.watermark,
+        past: target.past,
+        future: target.future,
+        editingTemplateId: target.editingTemplateId,
+        boundaryHint: target.boundaryHint,
+        pdfPassword: target.pdfPassword,
+        selectedPlacedStampId: null,
+        selectedPlacedStampIds: [],
+      }
+    }),
+
+  copyLayout: (scope) => {
+    const state = get()
+    const stamps =
+      scope === 'page'
+        ? (state.pageStamps[state.currentPage] || []).map((s) => JSON.parse(JSON.stringify(s)) as PageStamp)
+        : Object.values(state.pageStamps)
+            .flat()
+            .map((s) => JSON.parse(JSON.stringify(s)) as PageStamp)
+    const cross = scope === 'all' ? JSON.parse(JSON.stringify(state.crossPageStamps)) : []
+    if (stamps.length === 0 && cross.length === 0) return 0
+    set({
+      layoutClipboard: {
+        scope,
+        sourcePage: state.currentPage,
+        pageStamps: stamps,
+        crossPageStamps: cross,
+      },
+    })
+    return stamps.length + cross.length
+  },
+
+  pasteLayout: () => {
+    const state = get()
+    const clip = state.layoutClipboard
+    if (!clip || !state.pdfFile) return 0
+    const nextPageStamps: Record<number, PageStamp[]> = {}
+    for (const [k, list] of Object.entries(state.pageStamps)) {
+      nextPageStamps[Number(k)] = [...list]
+    }
+    let count = 0
+    for (const stamp of clip.pageStamps) {
+      const targetPage =
+        clip.scope === 'page'
+          ? state.currentPage
+          : Math.max(0, Math.min(state.pdfFile.pageCount - 1, stamp.position.pageIndex))
+      const copy = cloneStampForPaste(stamp, targetPage, generateId)
+      nextPageStamps[targetPage] = [...(nextPageStamps[targetPage] || []), copy]
+      count++
+    }
+    const nextCross =
+      clip.scope === 'all' && clip.crossPageStamps.length > 0
+        ? [
+            ...state.crossPageStamps,
+            ...clip.crossPageStamps.map((c) => ({ ...c, id: generateId() })),
+          ]
+        : state.crossPageStamps
+    count += clip.scope === 'all' ? clip.crossPageStamps.length : 0
+    set({
+      ...withHistory(state),
+      pageStamps: nextPageStamps,
+      crossPageStamps: nextCross,
+    })
+    return count
+  },
 
   setPdfBuffer: (buffer) => set({ pdfBuffer: buffer }),
 

@@ -18,6 +18,8 @@ import { restoreWatch, stopAllRuntimes } from './services/watchService'
 import { getCachedPrefs, loadPrefs } from './prefs'
 import { createTray, destroyTray } from './tray'
 import { destroyHeadlessWorker } from './headlessWorker'
+import { hasCliFlag, parseCliArgs } from '../core/cliArgs'
+import { runCli } from './cli'
 import { IpcChannels } from '../types'
 
 /**
@@ -64,11 +66,14 @@ function dispatchExternalPdf(filePath: string): void {
   }
 }
 
+// 【FEAT-39】CLI 无头模式：跳过单实例锁与主窗口创建
+const isCliInvocation = hasCliFlag(process.argv)
+
 // 【FEAT-33】单实例锁：系统右键/双击打开 PDF 时复用已有窗口
-const gotLock = app.requestSingleInstanceLock()
+const gotLock = isCliInvocation ? true : app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
-} else {
+} else if (!isCliInvocation) {
   app.on('second-instance', (_event, argv) => {
     showMainWindow()
     const pdfArg = extractPdfArg(argv)
@@ -87,6 +92,11 @@ app.on('open-file', (event, filePath) => {
 /** 应用就绪后创建窗口 */
 app.whenReady().then(async () => {
   if (!gotLock) return
+  if (isCliInvocation) {
+    const code = await runCli(parseCliArgs(process.argv))
+    app.exit(code)
+    return
+  }
   // 【FEAT-16】日志服务尽早初始化：清理旧日志 + 捕获进程级异常
   logService.init()
   setupDockIcon()

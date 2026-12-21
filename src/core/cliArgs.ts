@@ -1,42 +1,58 @@
 /**
- * 命令行无头接口参数解析纯函数层（FEAT-39）
+ * 命令行无头接口参数解析纯函数层（FEAT-39 / FEAT-47）
  *
  * 零依赖：供主进程 CLI 入口与 Vitest 单测共用。
  *
  * 支持形态：
- *   StampDesk --cli --input a.pdf --template tpl_1 --output out.pdf [--flatten] [--dpi 200] [--json]
- *   StampDesk --help | -h
- *   StampDesk --version | -v
+ *   单文件：StampDesk --cli --input a.pdf --template tpl_1 --output out.pdf [options]
+ *   批处理：StampDesk --cli --input-dir ./in --template tpl_1 --output-dir ./out [options]
+ *   帮助：  StampDesk --help | -h
+ *   版本：  StampDesk --version | -v
  */
 
-export type CliMode = 'gui' | 'run' | 'help' | 'version' | 'error'
+export type CliMode = 'gui' | 'run' | 'batch' | 'help' | 'version' | 'error'
 
 export interface CliParsedArgs {
   mode: CliMode
   input?: string
   output?: string
+  inputDir?: string
+  outputDir?: string
   template?: string
+  rules?: string
+  cert?: string
+  /** 证书密码所在的环境变量名（严禁直接通过命令行明文传密码） */
+  passwordEnv?: string
+  /** 可选：覆盖动态递增编号章的起始偏移 */
+  serialStart?: number
   flatten: boolean
   dpi: 150 | 200 | 300
   json: boolean
   error?: string
 }
 
-export const CLI_HELP_TEXT = `StampDesk CLI (v1.4.0) - Headless PDF Stamping
+export const CLI_HELP_TEXT = `StampDesk CLI (v1.5.0) - Headless PDF Stamping
 
 Usage:
-  StampDesk --cli --input <file.pdf> --template <id-or-name> --output <out.pdf> [options]
+  Single: StampDesk --cli --input <file.pdf> --template <id-or-name> --output <out.pdf> [options]
+  Batch:  StampDesk --cli --input-dir <dir> --template <id-or-name> --output-dir <dir> [options]
 
 Options:
-  --cli                  Enable headless CLI mode (no GUI window)
-  --input, -i <path>     Input PDF file path (required)
-  --output, -o <path>    Output PDF file path (required)
-  --template, -t <ref>   Template ID or exact name (required)
-  --flatten              Rasterize output PDF to prevent stamp removal
-  --dpi <150|200|300>    Flatten DPI preset (default: 200)
-  --json                 Print result as JSON
-  --help, -h             Show this help message
-  --version, -v          Show version number
+  --cli                     Enable headless CLI mode (no GUI window)
+  --input, -i <path>        Input PDF file path (single mode)
+  --output, -o <path>       Output PDF file path (single mode)
+  --input-dir <dir>         Input directory containing PDFs (batch mode)
+  --output-dir <dir>        Output directory for stamped PDFs (batch mode)
+  --template, -t <ref>      Template ID or exact name (required)
+  --rules <path>            Optional JSON batch routing rules file
+  --cert <path>             Optional .p12/.pfx certificate for digital signing
+  --password-env <VAR>      Environment variable name holding certificate password
+  --serial-start <N>        Optional starting offset for serial number stamps (default: 0)
+  --flatten                 Rasterize output PDF to prevent stamp removal
+  --dpi <150|200|300>       Flatten DPI preset (default: 200)
+  --json                    Print result as JSON
+  --help, -h                Show this help message
+  --version, -v             Show version number
 `
 
 const VALID_DPIS = new Set([150, 200, 300])
@@ -90,10 +106,49 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
       result.output = next
       continue
     }
+    if (token === '--input-dir') {
+      const next = args[++i]
+      if (!next) return { ...result, mode: 'error', error: 'Missing value for --input-dir' }
+      result.inputDir = next
+      continue
+    }
+    if (token === '--output-dir') {
+      const next = args[++i]
+      if (!next) return { ...result, mode: 'error', error: 'Missing value for --output-dir' }
+      result.outputDir = next
+      continue
+    }
     if (token === '--template' || token === '-t') {
       const next = args[++i]
       if (!next) return { ...result, mode: 'error', error: 'Missing value for --template' }
       result.template = next
+      continue
+    }
+    if (token === '--rules') {
+      const next = args[++i]
+      if (!next) return { ...result, mode: 'error', error: 'Missing value for --rules' }
+      result.rules = next
+      continue
+    }
+    if (token === '--cert') {
+      const next = args[++i]
+      if (!next) return { ...result, mode: 'error', error: 'Missing value for --cert' }
+      result.cert = next
+      continue
+    }
+    if (token === '--password-env') {
+      const next = args[++i]
+      if (!next) return { ...result, mode: 'error', error: 'Missing value for --password-env' }
+      result.passwordEnv = next
+      continue
+    }
+    if (token === '--serial-start') {
+      const raw = args[++i]
+      const n = Number(raw)
+      if (!raw || !Number.isInteger(n) || n < 0) {
+        return { ...result, mode: 'error', error: 'Invalid --serial-start value (expected non-negative integer)' }
+      }
+      result.serialStart = n
       continue
     }
     if (token === '--dpi') {
@@ -104,6 +159,13 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
       result.dpi = next as 150 | 200 | 300
       continue
     }
+    if (token === '--password') {
+      return {
+        ...result,
+        mode: 'error',
+        error: 'Plaintext --password is not allowed; use --password-env <ENV_VAR> instead',
+      }
+    }
     if (cliRequested && token.startsWith('-')) {
       return { ...result, mode: 'error', error: `Unknown option: ${token}` }
     }
@@ -113,8 +175,17 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     return result
   }
 
+  if (!result.template) {
+    return { ...result, mode: 'error', error: 'Missing required argument: --template' }
+  }
+
+  if (result.inputDir || result.outputDir) {
+    if (!result.inputDir) return { ...result, mode: 'error', error: 'Missing required argument: --input-dir' }
+    if (!result.outputDir) return { ...result, mode: 'error', error: 'Missing required argument: --output-dir' }
+    return { ...result, mode: 'batch' }
+  }
+
   if (!result.input) return { ...result, mode: 'error', error: 'Missing required argument: --input' }
-  if (!result.template) return { ...result, mode: 'error', error: 'Missing required argument: --template' }
   if (!result.output) return { ...result, mode: 'error', error: 'Missing required argument: --output' }
 
   return { ...result, mode: 'run' }

@@ -617,13 +617,25 @@ export interface RecentFileItem {
   openedAt: number
 }
 
-/** 【FEAT-33】工作区未导出草稿快照 */
+/** 【FEAT-33/43】工作区未导出草稿快照（支持多标签页会话） */
+export interface WorkspaceDraftTab {
+  pdfFilePath: string
+  pdfFileName: string
+  pageStamps: Record<number, PageStamp[]>
+  crossPageStamps: CrossPageStampConfig[]
+  watermark: WatermarkConfig
+}
+
 export interface WorkspaceDraft {
   pdfFilePath: string
   pdfFileName: string
   pageStamps: Record<number, PageStamp[]>
   crossPageStamps: CrossPageStampConfig[]
   watermark: WatermarkConfig
+  /** 【FEAT-43】多标签页快照列表（可选，兼容旧版单文件草稿） */
+  tabs?: WorkspaceDraftTab[]
+  /** 【FEAT-43】保存时的活动标签文件路径 */
+  activeFilePath?: string
   savedAt: number
 }
 

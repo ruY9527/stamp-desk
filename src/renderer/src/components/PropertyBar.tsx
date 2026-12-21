@@ -256,6 +256,23 @@ export function PropertyBar() {
             />
             <span>{Math.round((pos.opacity ?? 1) * 100)}%</span>
           </label>
+          {/* 【FEAT-45】透明度快捷预设 */}
+          <div className="flex items-center gap-0.5">
+            {[1, 0.85, 0.7].map((val) => (
+              <button
+                key={val}
+                onClick={() => updateSelectedStamp({ opacity: val })}
+                className={`px-1 py-0.5 rounded border text-[10px] ${
+                  Math.abs((pos.opacity ?? 1) - val) < 0.01
+                    ? 'border-blue-500 bg-blue-50 text-blue-600'
+                    : 'border-gray-200 text-gray-500 hover:bg-gray-50'
+                }`}
+                title={`透明度 ${Math.round(val * 100)}%`}
+              >
+                {Math.round(val * 100)}%
+              </button>
+            ))}
+          </div>
 
           {/* 旋转角度 */}
           <label className="flex items-center gap-1 text-gray-600">
@@ -271,6 +288,23 @@ export function PropertyBar() {
             />
             °
           </label>
+          {/* 【FEAT-45】旋转角度快捷预设 */}
+          <div className="flex items-center gap-0.5">
+            {[0, 345, 15].map((deg) => (
+              <button
+                key={deg}
+                onClick={() => updateSelectedStamp({ rotation: deg })}
+                className={`px-1 py-0.5 rounded border text-[10px] ${
+                  Math.round(pos.rotation) % 360 === deg
+                    ? 'border-blue-500 bg-blue-50 text-blue-600'
+                    : 'border-gray-200 text-gray-500 hover:bg-gray-50'
+                }`}
+                title={`旋转 ${deg === 345 ? '-15' : deg}°`}
+              >
+                {deg === 345 ? '-15°' : `${deg}°`}
+              </button>
+            ))}
+          </div>
 
           {/* 居中 */}
           <div className="flex items-center gap-1 border-l border-gray-200 pl-3">

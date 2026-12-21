@@ -37,6 +37,7 @@ import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 import { BatchPreviewModal } from './BatchPreviewModal'
 import { nextSerialStartNumber } from '../../../core/dynamicStamp'
+import { findLockedStampIds, collectTemplateStampIds } from '../../../core/pinGuard'
 import { resolveStampsForExport, resolveTemplateForExport } from './Toolbar'
 import type {
   BatchTask,
@@ -615,6 +616,29 @@ export function BatchPanel() {
   const handleStartBatch = async () => {
     const pendingTasks = batchTasks.filter((t) => t.status === 'pending')
     if (pendingTasks.length === 0) return
+
+    // 【FEAT-43】PIN 锁守卫：若待用模板/当前布局引用了未解锁的受保护印章，阻止启动并提示
+    const { unlockedStampIds, pageStamps: curPageStamps, crossPageStamps: curCross } = useStampStore.getState()
+    const referencedIds = new Set<string>()
+    for (const task of pendingTasks) {
+      if (task.templateId) {
+        const tpl = templates.find((t) => t.id === task.templateId)
+        for (const id of collectTemplateStampIds(tpl)) referencedIds.add(id)
+      } else {
+        for (const list of Object.values(curPageStamps)) {
+          for (const s of list) referencedIds.add(s.stampConfigId)
+        }
+        for (const c of curCross) referencedIds.add(c.stampConfigId)
+      }
+    }
+    const lockedIds = findLockedStampIds(referencedIds, stampConfigs, unlockedStampIds)
+    if (lockedIds.length > 0) {
+      const names = lockedIds
+        .map((id) => stampConfigs.find((c) => c.id === id)?.name || id)
+        .join('、')
+      toast.warning(`以下受 PIN 保护的印章尚未解锁：${names}。请先在右侧印章库解锁后再执行批量处理。`)
+      return
+    }
 
     // 安全导出前置校验：签名必须证书已验证
     if (signEnabled && (!certPath || !certInfo)) {

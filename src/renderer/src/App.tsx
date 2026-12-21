@@ -77,12 +77,34 @@ export default function App() {
     const totalPlaced = Object.values(pageStamps).reduce((acc, l) => acc + l.length, 0)
     if (totalPlaced === 0 && crossPageStamps.length === 0 && !watermark.enabled) return
     const timer = setTimeout(() => {
+      const storeTabs = useStampStore.getState().tabs
+      const draftTabs = storeTabs
+        .filter((t) => t.pdfFile && !t.pdfFile.filePath.startsWith('virtual:'))
+        .map((t) =>
+          t.id === useStampStore.getState().activeTabId
+            ? {
+                pdfFilePath: pdfFile.filePath,
+                pdfFileName: pdfFile.fileName,
+                pageStamps,
+                crossPageStamps,
+                watermark,
+              }
+            : {
+                pdfFilePath: t.pdfFile!.filePath,
+                pdfFileName: t.pdfFile!.fileName,
+                pageStamps: t.pageStamps,
+                crossPageStamps: t.crossPageStamps,
+                watermark: t.watermark,
+              }
+        )
       void window.electronAPI.saveDraft({
         pdfFilePath: pdfFile.filePath,
         pdfFileName: pdfFile.fileName,
         pageStamps,
         crossPageStamps,
         watermark,
+        tabs: draftTabs.length > 0 ? draftTabs : undefined,
+        activeFilePath: pdfFile.filePath,
         savedAt: Date.now(),
       })
     }, 2000)
@@ -123,11 +145,35 @@ export default function App() {
     }
   }
 
-  /** 【FEAT-33】一键恢复上次未导出的工作区草稿 */
+  /** 【FEAT-33/43】一键恢复上次未导出的工作区草稿（支持多标签页恢复） */
   const handleRestoreDraft = async () => {
     if (!pendingDraft) return
     const draft = pendingDraft
     setPendingDraft(null)
+    if (draft.tabs && draft.tabs.length > 0) {
+      let restored = 0
+      for (const tabDraft of draft.tabs) {
+        try {
+          await openPdfFile(tabDraft.pdfFilePath, tabDraft.pdfFileName)
+          useStampStore.setState({
+            pageStamps: tabDraft.pageStamps || {},
+            crossPageStamps: tabDraft.crossPageStamps || [],
+            watermark: tabDraft.watermark || useStampStore.getState().watermark,
+          })
+          restored++
+        } catch {
+          // 单个历史文件被移动或删除时跳过，不阻塞其余标签恢复
+        }
+      }
+      if (draft.activeFilePath) {
+        const target = useStampStore
+          .getState()
+          .tabs.find((t) => t.filePath === draft.activeFilePath)
+        if (target) useStampStore.getState().switchTab(target.id)
+      }
+      toast.success(`已恢复 ${restored} 个草稿标签页`)
+      return
+    }
     await openPdfFile(draft.pdfFilePath, draft.pdfFileName)
     useStampStore.setState({
       pageStamps: draft.pageStamps || {},

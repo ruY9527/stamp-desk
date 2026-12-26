@@ -65,6 +65,8 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
   const [verifying, setVerifying] = useState(false)
   const [showGenCert, setShowGenCert] = useState(false)
   const [busy, setBusy] = useState(false)
+  // 【FEAT-75】导出完成后默认动作（none | reveal | open）
+  const [afterExportAction, setAfterExportAction] = useState<'none' | 'reveal' | 'open'>('none')
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -73,6 +75,14 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
 
   useEffect(() => {
     mountedRef.current = true
+    void window.electronAPI
+      .getTraySetting()
+      .then((prefs) => {
+        if (mountedRef.current && prefs?.afterExportAction) {
+          setAfterExportAction(prefs.afterExportAction)
+        }
+      })
+      .catch(() => {})
     return () => {
       mountedRef.current = false
     }
@@ -274,6 +284,12 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
         // 【FEAT-33】导出成功后清除未导出草稿
         void window.electronAPI.clearDraft()
         toast.success('导出成功：' + saved.split(/[/\\]/).pop())
+        // 【FEAT-75】按用户偏好执行导出后动作
+        if (afterExportAction === 'reveal') {
+          void window.electronAPI.showItemInFolder(saved)
+        } else if (afterExportAction === 'open') {
+          void window.electronAPI.openFilePath(saved)
+        }
         onClose()
       }
     } catch (err) {
@@ -511,21 +527,40 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
         </div>
 
         {/* 底部操作 */}
-        <div className="flex justify-end gap-2 px-5 py-3 border-t bg-gray-50">
-          <button
-            onClick={onClose}
-            disabled={busy}
-            className="px-4 py-2 text-sm border rounded-md hover:bg-white disabled:opacity-50"
-          >
-            {t('common.cancel')}
-          </button>
-          <button
-            onClick={handleExport}
-            disabled={busy}
-            className="px-4 py-2 text-sm bg-green-500 text-white rounded-md hover:bg-green-600 disabled:opacity-50 flex items-center gap-1"
-          >
-            {busy ? <Loader2 size={14} className="animate-spin" /> : t('export.confirm')}
-          </button>
+        <div className="flex items-center justify-between gap-2 px-5 py-3 border-t bg-gray-50 dark:bg-secondary/40 dark:border-border">
+          <label className="flex items-center gap-1.5 text-xs text-gray-600 dark:text-muted-foreground">
+            <span>导出后</span>
+            <select
+              value={afterExportAction}
+              disabled={busy}
+              onChange={(e) => {
+                const next = e.target.value as 'none' | 'reveal' | 'open'
+                setAfterExportAction(next)
+                void window.electronAPI.setTraySetting({ afterExportAction: next })
+              }}
+              className="border border-gray-200 dark:border-border dark:bg-card rounded px-1.5 py-1 text-xs"
+            >
+              <option value="none">无动作</option>
+              <option value="reveal">在文件夹中定位</option>
+              <option value="open">用默认应用打开</option>
+            </select>
+          </label>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={onClose}
+              disabled={busy}
+              className="px-4 py-2 text-sm border rounded-md hover:bg-white disabled:opacity-50"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              onClick={handleExport}
+              disabled={busy}
+              className="px-4 py-2 text-sm bg-green-500 text-white rounded-md hover:bg-green-600 disabled:opacity-50 flex items-center gap-1"
+            >
+              {busy ? <Loader2 size={14} className="animate-spin" /> : t('export.confirm')}
+            </button>
+          </div>
         </div>
       </div>
       {/* 【FEAT-31】内置自签名 P12 证书生成器弹窗 */}

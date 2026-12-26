@@ -18,10 +18,16 @@ import {
   Download,
   ShieldPlus,
   Trash2,
+  FolderOpen,
+  FileSpreadsheet,
 } from 'lucide-react'
 import { toast } from './Toast'
 import { useI18n } from '../hooks/useI18n'
-import { buildVerifyReportHtml } from '../../../core/verifyStatus'
+import {
+  buildVerifyReportHtml,
+  buildBatchVerifyCsv,
+  buildBatchVerifyHtml,
+} from '../../../core/verifyStatus'
 import type { PdfVerifyReport, TrustedCertEntry } from '@shared/index'
 
 interface VerifyPdfModalProps {
@@ -32,6 +38,9 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
   const [report, setReport] = useState<PdfVerifyReport | null>(null)
+  /** 【FEAT-73】批量核验结果列表与进度 */
+  const [batchReports, setBatchReports] = useState<PdfVerifyReport[]>([])
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [trustedCerts, setTrustedCerts] = useState<TrustedCertEntry[]>([])
   const [showTrusted, setShowTrusted] = useState(false)
@@ -111,11 +120,108 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
     }
   }
 
+  const handleExportBatchCsv = async () => {
+    if (batchReports.length === 0) return
+    try {
+      const csv = buildBatchVerifyCsv(batchReports)
+      const saved = await window.electronAPI.saveBatchReport(
+        csv,
+        `stampdesk-verify-batch-${new Date().toISOString().slice(0, 10)}.csv`
+      )
+      if (saved) toast.success(`批量核验 CSV 已导出：${saved.split(/[/\\]/).pop()}`)
+    } catch (err) {
+      toast.error('导出 CSV 失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  const handleExportBatchHtml = async () => {
+    if (batchReports.length === 0) return
+    try {
+      const html = buildBatchVerifyHtml(batchReports)
+      const saved = await window.electronAPI.exportVerifyReport(
+        html,
+        `stampdesk-verify-batch-${new Date().toISOString().slice(0, 10)}.html`
+      )
+      if (saved) toast.success(`批量核验报告已导出：${saved.split(/[/\\]/).pop()}`)
+    } catch (err) {
+      toast.error('导出汇总报告失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  const runVerifyMany = async (filePaths: string[]) => {
+    if (busy || filePaths.length === 0) return
+    if (filePaths.length === 1) {
+      setBatchReports([])
+      setBatchProgress(null)
+      await runVerify(filePaths[0])
+      return
+    }
+    setBusy(true)
+    setBatchReports([])
+    setBatchProgress({ done: 0, total: filePaths.length })
+    const collected: PdfVerifyReport[] = []
+    try {
+      for (let i = 0; i < filePaths.length; i++) {
+        if (!mountedRef.current) return
+        try {
+          const res = await window.electronAPI.verifyPdfSignature(filePaths[i])
+          collected.push(res)
+        } catch (err) {
+          collected.push({
+            filePath: filePaths[i],
+            fileName: filePaths[i].split(/[/\\]/).pop() || filePaths[i],
+            fileSize: 0,
+            fileSha256: '',
+            signatures: [],
+            matchedAuditRecords: [],
+            overallStatus: 'unsigned',
+            summary: '核验读取失败：' + (err instanceof Error ? err.message : '未知错误'),
+          })
+        }
+        if (mountedRef.current) {
+          setBatchProgress({ done: i + 1, total: filePaths.length })
+          setBatchReports([...collected])
+        }
+      }
+      if (mountedRef.current && collected.length > 0) {
+        setReport(collected[0])
+        const tampered = collected.filter((r) => r.overallStatus === 'tampered').length
+        if (tampered > 0) {
+          toast.warning(`批量核验完成：共 ${collected.length} 份，发现 ${tampered} 份存在篡改风险！`)
+        } else {
+          toast.success(`批量核验完成：共 ${collected.length} 份 PDF`)
+        }
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusy(false)
+        setBatchProgress(null)
+      }
+    }
+  }
+
   const handleSelect = async () => {
     if (busy) return
     const paths = await window.electronAPI.selectPdf()
     if (paths && paths.length > 0) {
-      await runVerify(paths[0])
+      await runVerifyMany(paths)
+    }
+  }
+
+  /** 【FEAT-73】选择整个文件夹批量核验 */
+  const handleSelectFolder = async () => {
+    if (busy) return
+    const dir = await window.electronAPI.selectDirectory()
+    if (!dir) return
+    try {
+      const scanned = await window.electronAPI.scanPdfFolder(dir)
+      if (!scanned || scanned.length === 0) {
+        toast.warning('该文件夹下未找到任何 PDF 文件')
+        return
+      }
+      await runVerifyMany(scanned)
+    } catch (err) {
+      toast.error('扫描文件夹失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
   }
 
@@ -124,15 +230,17 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
     e.stopPropagation()
     setDragging(false)
     if (busy) return
-    const file = Array.from(e.dataTransfer.files).find((f) =>
+    const pdfFiles = Array.from(e.dataTransfer.files).filter((f) =>
       f.name.toLowerCase().endsWith('.pdf')
     )
-    if (!file) {
-      toast.warning('请拖入 PDF 文件进行核验')
+    if (pdfFiles.length === 0) {
+      toast.warning('请拖入一个或多个 PDF 文件进行核验')
       return
     }
-    const p = window.electronAPI.getPathForFile(file)
-    if (p) await runVerify(p)
+    const paths = pdfFiles
+      .map((f) => window.electronAPI.getPathForFile(f))
+      .filter((p): p is string => Boolean(p))
+    if (paths.length > 0) await runVerifyMany(paths)
   }
 
   const statusStyle = (status: PdfVerifyReport['overallStatus']) => {
@@ -181,6 +289,15 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
             <ShieldCheck size={16} className="text-emerald-600" /> {t('verify.title')}
           </span>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSelectFolder()}
+              className="px-2 py-1 text-xs border border-gray-200 dark:border-border rounded hover:bg-gray-50 dark:hover:bg-secondary flex items-center gap-1 disabled:opacity-40"
+              title="选择文件夹批量核验其中所有 PDF"
+            >
+              <FolderOpen size={13} className="text-blue-500" /> 核验文件夹
+            </button>
             <button
               type="button"
               onClick={() => setShowTrusted((v) => !v)}
@@ -252,20 +369,101 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
           >
             {busy ? (
               <div className="flex items-center justify-center gap-2 text-sm text-blue-600">
-                <Loader2 size={18} className="animate-spin" /> 正在计算 SHA-256 并校验 PKCS#7 数字签名...
+                <Loader2 size={18} className="animate-spin" />
+                {batchProgress
+                  ? `正在批量核验 (${batchProgress.done}/${batchProgress.total})…`
+                  : '正在计算 SHA-256 并校验 PKCS#7 数字签名...'}
               </div>
             ) : (
               <div className="space-y-1">
                 <div className="flex justify-center text-blue-500">
                   <FileSearch size={28} />
                 </div>
-                <div className="text-sm font-medium">点击选择或拖拽已盖章 PDF 到此处核验</div>
+                <div className="text-sm font-medium">点击选择或拖拽单个/多个已盖章 PDF 到此处核验</div>
                 <div className="text-xs text-gray-400">
-                  自动校验 PKCS#7 数字签名完整性，并与本机签章台账哈希比对
+                  支持多选 PDF 或点击顶部「核验文件夹」一键批量验收，并导出 CSV / HTML 汇总报告
                 </div>
               </div>
             )}
           </div>
+
+          {/* 【FEAT-73】批量核验汇总表 */}
+          {batchReports.length > 1 && (
+            <div className="border border-gray-200 dark:border-border rounded-lg overflow-hidden text-xs">
+              <div className="px-3 py-2 bg-gray-50 dark:bg-secondary/60 border-b border-gray-200 dark:border-border flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-medium">
+                  <span>批量核验汇总（{batchReports.length} 份）</span>
+                  <span className="text-emerald-600">
+                    有效 {batchReports.filter((r) => r.overallStatus === 'verified').length}
+                  </span>
+                  <span className="text-amber-600">
+                    注意 {batchReports.filter((r) => r.overallStatus === 'warning').length}
+                  </span>
+                  <span className="text-red-600">
+                    篡改 {batchReports.filter((r) => r.overallStatus === 'tampered').length}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportBatchCsv()}
+                    className="px-2 py-0.5 rounded border border-gray-300 dark:border-border bg-white dark:bg-card hover:bg-gray-50 flex items-center gap-1"
+                  >
+                    <FileSpreadsheet size={12} /> 导出 CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportBatchHtml()}
+                    className="px-2 py-0.5 rounded bg-blue-500 text-white hover:bg-blue-600 flex items-center gap-1"
+                  >
+                    <Download size={12} /> 导出汇总 HTML
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-44 overflow-auto divide-y divide-gray-100 dark:divide-border">
+                {batchReports.map((item) => {
+                  const active = report?.filePath === item.filePath
+                  return (
+                    <div
+                      key={item.filePath}
+                      onClick={() => setReport(item)}
+                      className={`px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer ${
+                        active
+                          ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                          : 'hover:bg-gray-50 dark:hover:bg-secondary/40'
+                      }`}
+                    >
+                      <span className="truncate font-medium flex-1" title={item.filePath}>
+                        {item.fileName}
+                      </span>
+                      <span className="text-gray-400 shrink-0">
+                        签名 {item.signatures.length} · 台账 {item.matchedAuditRecords.length}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 font-medium ${
+                          item.overallStatus === 'verified'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : item.overallStatus === 'tampered'
+                              ? 'bg-red-100 text-red-700'
+                              : item.overallStatus === 'warning'
+                                ? 'bg-amber-100 text-amber-700'
+                                : 'bg-gray-100 text-gray-600'
+                        }`}
+                      >
+                        {item.overallStatus === 'verified'
+                          ? '完整有效'
+                          : item.overallStatus === 'tampered'
+                            ? '疑似篡改'
+                            : item.overallStatus === 'warning'
+                              ? '需注意'
+                              : '无签名'}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           {report && (
             <div className="space-y-3 text-xs">

@@ -1,7 +1,7 @@
 /**
  * 多标签页工作台与跨文档布局复制栏（FEAT-37 / FEAT-38）
  */
-import { Copy, ClipboardPaste, FileText, Plus, X } from 'lucide-react'
+import { Columns2, Copy, ClipboardPaste, FileText, Plus, X } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
@@ -9,9 +9,12 @@ import { useI18n } from '../hooks/useI18n'
 
 interface TabBarProps {
   onOpenNewPdf: (filePath: string, fileName?: string) => Promise<void>
+  /** 【FEAT-71】双文档并排对比开关 */
+  compareMode?: boolean
+  onToggleCompare?: () => void
 }
 
-export function TabBar({ onOpenNewPdf }: TabBarProps) {
+export function TabBar({ onOpenNewPdf, compareMode, onToggleCompare }: TabBarProps) {
   const tabs = useStampStore((s) => s.tabs)
   const activeTabId = useStampStore((s) => s.activeTabId)
   const switchTab = useStampStore((s) => s.switchTab)
@@ -117,8 +120,21 @@ export function TabBar({ onOpenNewPdf }: TabBarProps) {
         </button>
       </div>
 
-      {/* 【FEAT-38】跨文档复制 / 粘贴印章布局 */}
+      {/* 【FEAT-38 / FEAT-71】双文档并排对比 & 跨文档复制 / 粘贴印章布局 */}
       <div className="flex items-center gap-1 shrink-0 pl-2 border-l border-gray-200 dark:border-gray-700">
+        {tabs.length >= 2 && onToggleCompare && (
+          <button
+            onClick={onToggleCompare}
+            className={`px-2 py-1 rounded flex items-center gap-1 transition-colors ${
+              compareMode
+                ? 'bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 font-medium'
+                : 'hover:bg-gray-200 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300'
+            }`}
+            title="与另一标签页并排对比查看（支持同步翻页与缩放）"
+          >
+            <Columns2 size={12} /> 并排对比
+          </button>
+        )}
         <button
           onClick={() => handleCopy('page')}
           className="px-2 py-1 rounded hover:bg-gray-200 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300 flex items-center gap-1"

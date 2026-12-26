@@ -128,6 +128,14 @@ export function StampPanel() {
   const [renamingStampName, setRenamingStampName] = useState('')
   const [cutoutTarget, setCutoutTarget] = useState<CutoutTarget | null>(null)
   const [showGenerator, setShowGenerator] = useState(false)
+  // 【FEAT-72】加密备份导出/导入密码弹窗状态
+  const [bundlePwdModal, setBundlePwdModal] = useState<{
+    mode: 'export' | 'import'
+    filePath?: string
+  } | null>(null)
+  const [bundlePwd, setBundlePwd] = useState('')
+  const [bundlePwdConfirm, setBundlePwdConfirm] = useState('')
+  const [bundleBusy, setBundleBusy] = useState(false)
   // 【FEAT-13/49】日期章 / 页码章 / 手写签名弹窗
   const [showDateStamp, setShowDateStamp] = useState(false)
   const [showPageNumberStamp, setShowPageNumberStamp] = useState(false)
@@ -289,28 +297,64 @@ export function StampPanel() {
     }
   }
 
-  /** 【FEAT-07】导出印章库 + 模板备份 */
-  const handleExportBundle = async () => {
-    const saved = await window.electronAPI.exportBundle()
-    if (saved) toast.success(`备份已导出：${saved}`)
+  /** 【FEAT-07 / FEAT-72】导出印章库 + 模板备份（弹出加密密码选项，留空则为明文 JSON） */
+  const handleExportBundle = () => {
+    setBundlePwd('')
+    setBundlePwdConfirm('')
+    setBundlePwdModal({ mode: 'export' })
   }
 
-  /** 【FEAT-07】导入备份（合并去重） */
+  const executeExportBundle = async (password?: string) => {
+    setBundleBusy(true)
+    try {
+      const saved = await window.electronAPI.exportBundle(password)
+      if (saved) {
+        toast.success(password ? `加密备份已导出：${saved}` : `备份已导出：${saved}`)
+      }
+      setBundlePwdModal(null)
+      setBundlePwd('')
+      setBundlePwdConfirm('')
+    } catch (err) {
+      toast.error('导出失败：' + (err instanceof Error ? err.message : '未知错误'))
+    } finally {
+      setBundleBusy(false)
+    }
+  }
+
+  /** 【FEAT-07 / FEAT-72】导入备份（自动检测加密包并提示输入解密密码，按 ID 合并去重） */
   const handleImportBundle = async () => {
     const filePath = await window.electronAPI.selectBundle()
     if (!filePath) return
     try {
-      const result = await window.electronAPI.importBundle(filePath)
-      // 重新加载印章库与模板到 store
+      const encrypted = await window.electronAPI.isBundleEncrypted(filePath)
+      if (encrypted) {
+        setBundlePwd('')
+        setBundlePwdModal({ mode: 'import', filePath })
+        return
+      }
+      await executeImportBundle(filePath)
+    } catch (err) {
+      toast.error('导入失败：' + (err instanceof Error ? err.message : '文件格式错误'))
+    }
+  }
+
+  const executeImportBundle = async (filePath: string, password?: string) => {
+    setBundleBusy(true)
+    try {
+      const result = await window.electronAPI.importBundle(filePath, password)
       const [freshStamps, freshTemplates] = await Promise.all([
         window.electronAPI.loadStamps(),
         window.electronAPI.listTemplates(),
       ])
       setStampConfigs(freshStamps)
       setTemplates(freshTemplates)
+      setBundlePwdModal(null)
+      setBundlePwd('')
       toast.success(`导入完成：新增 ${result.stamps} 枚印章、${result.templates} 个模板`)
     } catch (err) {
-      toast.error('导入失败：' + (err instanceof Error ? err.message : '文件格式错误'))
+      toast.error('导入失败：' + (err instanceof Error ? err.message : '密码错误或文件格式无效'))
+    } finally {
+      setBundleBusy(false)
     }
   }
 
@@ -1319,6 +1363,84 @@ export function StampPanel() {
           />
         )}
       </Suspense>
+
+      {/* 【FEAT-72】AES-256-GCM 加密备份导出 / 解密导入密码弹窗 */}
+      {bundlePwdModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+          onClick={() => !bundleBusy && setBundlePwdModal(null)}
+        >
+          <div
+            className="bg-white dark:bg-card dark:text-foreground rounded-xl shadow-2xl w-[400px] max-w-[92vw] p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-sm font-semibold">
+              {bundlePwdModal.mode === 'export' ? '导出印章库与模板备份' : '输入加密备份解密密码'}
+            </div>
+            <p className="text-xs text-gray-500 dark:text-muted-foreground">
+              {bundlePwdModal.mode === 'export'
+                ? '设置密码将使用 AES-256-GCM + PBKDF2 离线加密为 .sdbundle.enc；留空则导出普通 JSON。'
+                : '检测到该备份文件已使用 AES-256-GCM 加密，请输入导出时设置的密码进行解密导入。'}
+            </p>
+            <input
+              type="password"
+              autoFocus
+              value={bundlePwd}
+              onChange={(e) => setBundlePwd(e.target.value)}
+              placeholder={bundlePwdModal.mode === 'export' ? '备份密码（可选，留空不加密）' : '请输入解密密码'}
+              className="w-full px-3 py-1.5 text-sm border border-gray-200 dark:border-border dark:bg-secondary rounded-md"
+            />
+            {bundlePwdModal.mode === 'export' && bundlePwd.length > 0 && (
+              <input
+                type="password"
+                value={bundlePwdConfirm}
+                onChange={(e) => setBundlePwdConfirm(e.target.value)}
+                placeholder="再次确认备份密码"
+                className="w-full px-3 py-1.5 text-sm border border-gray-200 dark:border-border dark:bg-secondary rounded-md"
+              />
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={bundleBusy}
+                onClick={() => setBundlePwdModal(null)}
+                className="px-3 py-1.5 text-xs border border-gray-300 dark:border-border rounded-md hover:bg-gray-50 dark:hover:bg-secondary"
+              >
+                取消
+              </button>
+              {bundlePwdModal.mode === 'export' ? (
+                <button
+                  type="button"
+                  disabled={bundleBusy}
+                  onClick={() => {
+                    if (bundlePwd.length > 0 && bundlePwd !== bundlePwdConfirm) {
+                      toast.warning('两次输入的密码不一致')
+                      return
+                    }
+                    void executeExportBundle(bundlePwd || undefined)
+                  }}
+                  className="px-3 py-1.5 text-xs bg-blue-500 text-white rounded-md hover:bg-blue-600 disabled:opacity-50"
+                >
+                  {bundlePwd ? '加密导出 (.sdbundle.enc)' : '导出 JSON'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={bundleBusy || !bundlePwd}
+                  onClick={() => {
+                    if (bundlePwdModal.filePath) {
+                      void executeImportBundle(bundlePwdModal.filePath, bundlePwd)
+                    }
+                  }}
+                  className="px-3 py-1.5 text-xs bg-blue-500 text-white rounded-md hover:bg-blue-600 disabled:opacity-50"
+                >
+                  解密并导入
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

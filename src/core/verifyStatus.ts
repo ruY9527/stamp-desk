@@ -225,3 +225,107 @@ export function buildVerifyReportHtml(report: PdfVerifyReport, generatedAt = new
 </body>
 </html>`
 }
+
+function escapeCsvCell(val: string | number): string {
+  const s = String(val ?? '')
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`
+  }
+  return s
+}
+
+/**
+ * 【FEAT-73】生成批量 PDF 验签汇总 CSV（含 UTF-8 BOM 友好列头）
+ */
+export function buildBatchVerifyCsv(reports: PdfVerifyReport[]): string {
+  const header = [
+    '文件名',
+    '文件路径',
+    '综合状态',
+    '结论摘要',
+    '签名数',
+    '有效签名数',
+    '签名主体',
+    '台账命中数',
+    '文件SHA256',
+  ]
+  const rows = reports.map((r) => [
+    r.fileName,
+    r.filePath,
+    r.overallStatus,
+    r.summary,
+    r.signatures.length,
+    r.signatures.filter((s) => s.integrityValid).length,
+    r.signatures.map((s) => s.signerCN).join('; '),
+    r.matchedAuditRecords.length,
+    r.fileSha256,
+  ])
+  return [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\r\n')
+}
+
+/**
+ * 【FEAT-73】生成批量 PDF 验签汇总 HTML 报告
+ */
+export function buildBatchVerifyHtml(reports: PdfVerifyReport[], generatedAt = new Date()): string {
+  const verified = reports.filter((r) => r.overallStatus === 'verified').length
+  const warning = reports.filter((r) => r.overallStatus === 'warning').length
+  const tampered = reports.filter((r) => r.overallStatus === 'tampered').length
+  const unsigned = reports.filter((r) => r.overallStatus === 'unsigned').length
+  const badge = (s: VerifyOverallStatus) =>
+    s === 'verified'
+      ? '<span class="tag ok">完整有效</span>'
+      : s === 'tampered'
+        ? '<span class="tag bad">疑似篡改</span>'
+        : s === 'warning'
+          ? '<span class="tag warn">需注意</span>'
+          : '<span class="tag">无签名</span>'
+  const trs = reports
+    .map(
+      (r, i) => `<tr>
+        <td>${i + 1}</td>
+        <td>${escapeHtml(r.fileName)}</td>
+        <td>${badge(r.overallStatus)}</td>
+        <td>${r.signatures.length}</td>
+        <td>${r.matchedAuditRecords.length}</td>
+        <td>${escapeHtml(r.summary)}</td>
+        <td class="mono">${escapeHtml(r.fileSha256.slice(0, 16))}…</td>
+      </tr>`
+    )
+    .join('\n')
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>批量签章核验汇总报告</title>
+<style>
+  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; color: #1f2937; max-width: 1080px; margin: 28px auto; padding: 0 20px; line-height: 1.5; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .meta { color: #6b7280; font-size: 12px; margin-bottom: 16px; }
+  .stats { display: flex; gap: 12px; margin-bottom: 18px; font-size: 13px; }
+  .card { padding: 8px 14px; border-radius: 8px; border: 1px solid #e5e7eb; background: #f9fafb; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { border: 1px solid #e5e7eb; padding: 7px 9px; text-align: left; word-break: break-all; }
+  th { background: #f9fafb; font-weight: 600; }
+  .mono { font-family: Consolas, monospace; font-size: 11px; }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: #f3f4f6; color: #374151; }
+  .tag.ok { background: #d1fae5; color: #065f46; }
+  .tag.warn { background: #fef3c7; color: #92400e; }
+  .tag.bad { background: #fee2e2; color: #991b1b; }
+</style>
+</head>
+<body>
+  <h1>StampDesk 批量电子签章核验汇总报告</h1>
+  <div class="meta">生成时间：${escapeHtml(generatedAt.toISOString())} · 共核验 ${reports.length} 份 PDF</div>
+  <div class="stats">
+    <div class="card">完整有效：<strong>${verified}</strong></div>
+    <div class="card">需注意：<strong>${warning}</strong></div>
+    <div class="card">疑似篡改：<strong style="color:#b91c1c">${tampered}</strong></div>
+    <div class="card">无签名：<strong>${unsigned}</strong></div>
+  </div>
+  <table>
+    <thead><tr><th>#</th><th>文件名</th><th>状态</th><th>签名数</th><th>台账</th><th>核验结论</th><th>SHA-256</th></tr></thead>
+    <tbody>${trs}</tbody>
+  </table>
+</body>
+</html>`
+}

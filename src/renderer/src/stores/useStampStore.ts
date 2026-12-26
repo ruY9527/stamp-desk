@@ -20,6 +20,7 @@ import type {
   WatermarkConfig,
   RedactionBox,
   StampGroup,
+  PageRule,
 } from '@shared/index'
 import { generateId } from '../utils/file'
 import { renderWatermarkTile } from '../utils/watermarkDraw'
@@ -201,6 +202,8 @@ interface StampState {
   ) => void
   /** 【FEAT-04】修改选中印章属性（透明度/旋转/位置补丁），recordHistory=false 用于滑块拖动中避免刷爆历史 */
   updateSelectedStamp: (patch: Partial<PageStamp['position']>, recordHistory?: boolean) => void
+  /** 【FEAT-69】设置/清除选中印章的跨文档落章页码规则（保存为模板后生效于任意页数 PDF） */
+  updateSelectedStampPageRule: (rule: PageRule | undefined) => void
   /** 【FEAT-04】显式压入一条撤销快照（供滑块/旋转手柄开始拖动前调用一次） */
   pushHistory: () => void
   /** 【FEAT-04】方向键微调（传入归一化 delta），recordHistory=false 用于长按连发避免刷爆历史 */
@@ -1110,6 +1113,33 @@ export const useStampStore = create<StampState>((set, get) => ({
                     : s.position.opacity,
               },
             }
+          }),
+        },
+      }))
+      return
+    }
+  },
+
+  updateSelectedStampPageRule: (rule) => {
+    const { selectedPlacedStampId, pageStamps } = get()
+    if (!selectedPlacedStampId) return
+    for (const [k, list] of Object.entries(pageStamps)) {
+      const target = list.find((s) => s.id === selectedPlacedStampId)
+      if (!target) continue
+      if (target.position.locked) return
+      const pageIndex = Number(k)
+      set((state) => ({
+        ...withHistory(state),
+        pageStamps: {
+          ...state.pageStamps,
+          [pageIndex]: (state.pageStamps[pageIndex] || []).map((s) => {
+            if (s.id !== selectedPlacedStampId) return s
+            if (!rule || rule.type === 'exact') {
+              const next = { ...s }
+              delete next.pageRule
+              return next
+            }
+            return { ...s, pageRule: rule }
           }),
         },
       }))

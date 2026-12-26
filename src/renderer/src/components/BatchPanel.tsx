@@ -37,6 +37,7 @@ import { buildBatchReportCsv } from '../../../core/batchOutput'
 import type { BatchReportRow } from '../../../core/batchOutput'
 import { matchTemplateByFileName } from '../../../core/batchRouter'
 import type { BatchRoutingRule, RoutingMatchType } from '../../../core/batchRouter'
+import { parseCsvVarTable, resolveRowVarsForFile, type CsvVarTable } from '../../../core/csvMerge'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 
@@ -164,6 +165,29 @@ export function BatchPanel() {
   const routingSaveTimerRef = useRef<number | null>(null)
   const [showRouting, setShowRouting] = useState(false)
   const [previewTask, setPreviewTask] = useState<{ task: BatchTask; indexOffset: number } | null>(null)
+  /** 【FEAT-70】批量 CSV 变量合并表 */
+  const [csvTable, setCsvTable] = useState<CsvVarTable | null>(null)
+  const [csvFileName, setCsvFileName] = useState<string>('')
+
+  const handleImportCsvVars = async () => {
+    try {
+      const filePath = await window.electronAPI.selectCsv()
+      if (!filePath) return
+      const text = await window.electronAPI.readTextFile(filePath)
+      const parsed = parseCsvVarTable(text)
+      if (parsed.headers.length === 0 || parsed.rows.length === 0) {
+        toast.warning('CSV 文件为空或未解析到有效数据行')
+        return
+      }
+      setCsvTable(parsed)
+      setCsvFileName(filePath.split(/[\\/]/).pop() || filePath)
+      toast.success(
+        `已导入变量清单：${parsed.rows.length} 行，变量列：${parsed.headers.map((h) => `{${h}}`).join(' ')}`
+      )
+    } catch (err) {
+      toast.error('导入 CSV 失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
 
   useEffect(() => {
     void window.electronAPI
@@ -872,6 +896,7 @@ export function BatchPanel() {
         sha256,
         indexOffset,
         date: runDate,
+        customVars: resolveRowVarsForFile(csvTable, task.pdfFile.fileName, indexOffset),
       }
 
       let stampSource: {
@@ -1217,6 +1242,34 @@ export function BatchPanel() {
                 <option key={n} value={n}>{n}</option>
               ))}
             </select>
+            {/* 【FEAT-70】CSV 变量清单合并 */}
+            <div className="flex items-center gap-1 ml-2 pl-2 border-l border-gray-200 dark:border-border">
+              <button
+                type="button"
+                disabled={processing}
+                onClick={() => void handleImportCsvVars()}
+                className="text-xs border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 rounded px-2 py-0.5 hover:bg-indigo-100 disabled:opacity-40 flex items-center gap-1"
+                title="导入 CSV 变量清单，在动态文字章/二维码章中用 {列名} 按文件名或行号自动替换"
+              >
+                <FileSpreadsheet size={12} />
+                {csvTable ? `变量表: ${csvFileName} (${csvTable.rows.length}行)` : '导入 CSV 变量'}
+              </button>
+              {csvTable && (
+                <button
+                  type="button"
+                  disabled={processing}
+                  onClick={() => {
+                    setCsvTable(null)
+                    setCsvFileName('')
+                    toast.info('已清除 CSV 变量清单')
+                  }}
+                  className="p-0.5 rounded hover:bg-gray-200 text-gray-400 hover:text-red-500"
+                  title="清除 CSV 变量清单"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
           </div>
 
           {/* 【FEAT-17】安全导出：扁平化 + P12 数字签名（折叠子区） */}
@@ -2061,6 +2114,11 @@ export function BatchPanel() {
           <BatchPreviewModal
             task={previewTask.task}
             indexOffset={previewTask.indexOffset}
+            customVars={resolveRowVarsForFile(
+              csvTable,
+              previewTask.task.pdfFile.fileName,
+              previewTask.indexOffset
+            )}
             onClose={() => setPreviewTask(null)}
           />
         )}

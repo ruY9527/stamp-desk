@@ -23,9 +23,9 @@
       'nav.menu': '打开导航菜单',
 
       'hero.badgeFormat': 'v{version} · MIT 开源免费',
-      'hero.badgeFallback': 'v1.7.0 · MIT 开源免费',
+      'hero.badgeFallback': 'v1.8.0 · MIT 开源免费',
       'hero.title': '本地离线 · 专业级 PDF 签章工作台',
-      'hero.subtitle': '100% 本地离线不上传文档，集国标毫米级公章、骑缝章、涂黑脱敏与元数据清理、印章组合、全文搜词落章、多标签与 CLI 批处理、P12 数字签名及防篡改链式台账于一体。',
+      'hero.subtitle': '100% 本地离线不上传文档，集国标毫米级公章与印泥做旧仿真、骑缝章、CSV 变量合并批量盖章、双文档并排对比、涂黑脱敏、P12 数字签名、批量验签与加密备份于一体。',
       'hero.ctaDownload': '免费下载',
       'hero.ctaDemo': '在线交互体验',
       'hero.ctaSource': 'GitHub 源码',
@@ -194,9 +194,9 @@
       'nav.menu': 'Open navigation menu',
 
       'hero.badgeFormat': 'v{version} · MIT Open Source',
-      'hero.badgeFallback': 'v1.7.0 · MIT Open Source',
+      'hero.badgeFallback': 'v1.8.0 · MIT Open Source',
       'hero.title': 'Offline-First. Precision PDF Stamping Desk.',
-      'hero.subtitle': 'Your documents never leave your machine. Millimetre-accurate seals, cross-page binding, redaction & metadata scrubbing, stamp groups, full-text search stamping, headless CLI, P12 digital signatures and hash-chained audit ledgers.',
+      'hero.subtitle': 'Your documents never leave your machine. Millimetre-accurate seals & aged ink filters, cross-page binding, CSV mail-merge batch stamping, side-by-side PDF diff, redaction, P12 digital signatures, batch verification and encrypted backups.',
       'hero.ctaDownload': 'Download for free',
       'hero.ctaDemo': 'Try the live demo',
       'hero.ctaSource': 'View on GitHub',

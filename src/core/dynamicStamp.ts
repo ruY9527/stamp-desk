@@ -196,15 +196,25 @@ export const DEFAULT_DYNAMIC_PAGE_NUMBER_SPEC: DynamicPageNumberSpec = {
   fontSize: 28,
 }
 
-/** 【FEAT-26】解析自由文字章内容中的变量（{YYYY} {MM} {DD} {fileName}） */
+/** 【FEAT-26/70】解析自由文字章内容中的变量（{YYYY} {MM} {DD} {fileName} + CSV 自定义变量，单次替换防二次插值） */
 export function formatTextStampContent(
   text: string,
   date: Date = new Date(),
-  fileName?: string
+  fileName?: string,
+  customVars?: Record<string, string>
 ): string {
-  const withDate = applyDateVars(text || '', date)
+  if (!text) return ''
   const cleanName = (fileName || 'document.pdf').split(/[/\\]/).pop() || 'document.pdf'
-  return withDate.replace(/\{fileName\}/g, () => cleanName)
+  const replacements: Record<string, string> = {
+    ...(customVars || {}),
+    YYYY: String(date.getFullYear()),
+    MM: pad2(date.getMonth() + 1),
+    DD: pad2(date.getDate()),
+    fileName: cleanName,
+  }
+  return text.replace(/\{([^{}]+)\}/g, (match, key: string) =>
+    Object.prototype.hasOwnProperty.call(replacements, key) ? replacements[key] : match
+  )
 }
 
 /** 两位补零 */
@@ -301,7 +311,8 @@ export function resolveDynamicStampText(
   indexOffset = 0,
   date: Date = new Date(),
   fileName?: string,
-  pageInfo?: { pageIndex?: number; totalPages?: number }
+  pageInfo?: { pageIndex?: number; totalPages?: number },
+  customVars?: Record<string, string>
 ): string {
   if (spec.kind === 'date') {
     return formatDynamicDate(spec.format, resolveDynamicDate(spec, date))
@@ -310,7 +321,7 @@ export function resolveDynamicStampText(
     return formatSerialText(spec, indexOffset, date)
   }
   if (spec.kind === 'text') {
-    return formatTextStampContent(spec.text, date, fileName)
+    return formatTextStampContent(spec.text, date, fileName, customVars)
   }
   if (spec.kind === 'pageNumber') {
     return formatPageNumberText({

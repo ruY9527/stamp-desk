@@ -37,6 +37,12 @@ import type {
 } from '../../types'
 import { buildAuditCsv } from '../../core/auditExport'
 import { parseSharedTemplatePackage } from '../../core/templateShare'
+import {
+  encryptBundleJson,
+  decryptBundleJson,
+  isEncryptedBundleText,
+  type EncryptedBundleEnvelope,
+} from '../../core/bundleCrypto'
 import { createTray, destroyTray, refreshTrayMenu } from '../tray'
 import { getCachedPrefs, updatePrefs } from '../prefs'
 import {
@@ -357,6 +363,33 @@ export function registerIpcHandlers(): void {
     shell.showItemInFolder(filePath)
   })
 
+  /** 【FEAT-75】用系统默认应用打开文件 */
+  ipcMain.handle(IpcChannels.OPEN_FILE_PATH, async (_event, filePath: string) => {
+    return shell.openPath(filePath)
+  })
+
+  /** 【FEAT-70】选择 CSV 变量清单文件 */
+  ipcMain.handle(IpcChannels.SELECT_CSV, async () => {
+    const mainWindow = getMainWindow()
+    if (!mainWindow) return null
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择 CSV 变量清单',
+      filters: [{ name: 'CSV 文件', extensions: ['csv', 'txt'] }],
+      properties: ['openFile'],
+    })
+    if (result.canceled) return null
+    return result.filePaths[0]
+  })
+
+  /** 【FEAT-70】读取纯文本文件内容（用于 CSV 解析，限制 10MB） */
+  ipcMain.handle(IpcChannels.READ_TEXT_FILE, async (_event, filePath: string) => {
+    const stat = await fs.stat(filePath)
+    if (stat.size > 10 * 1024 * 1024) {
+      throw new Error('文本文件超过 10MB 大小限制')
+    }
+    return fs.readFile(filePath, 'utf-8')
+  })
+
   /** 模板与印章库持久化（已做路径安全校验） */
   ipcMain.handle(IpcChannels.SAVE_TEMPLATE, async (_event, template: StampTemplate) => {
     return storageService.saveTemplate(template)
@@ -377,14 +410,20 @@ export function registerIpcHandlers(): void {
     return storageService.loadStamps()
   })
 
-  /** 【FEAT-07】导出印章库 + 模板为单个 JSON 备份文件 */
-  ipcMain.handle(IpcChannels.EXPORT_BUNDLE, async () => {
+  /** 【FEAT-07 / FEAT-72】导出印章库 + 模板为备份文件（提供密码时使用 AES-256-GCM 加密为 .sdbundle.enc） */
+  ipcMain.handle(IpcChannels.EXPORT_BUNDLE, async (_event, password?: string) => {
     const mainWindow = getMainWindow()
     if (!mainWindow) return null
+    const useEnc = typeof password === 'string' && password.length > 0
+    const dateTag = new Date().toISOString().slice(0, 10)
     const result = await dialog.showSaveDialog(mainWindow, {
-      title: '导出印章库备份',
-      defaultPath: `stampdesk-backup-${new Date().toISOString().slice(0, 10)}.json`,
-      filters: [{ name: 'JSON 备份文件', extensions: ['json'] }],
+      title: useEnc ? '导出加密印章库备份' : '导出印章库备份',
+      defaultPath: useEnc
+        ? `stampdesk-backup-${dateTag}.sdbundle.enc`
+        : `stampdesk-backup-${dateTag}.json`,
+      filters: useEnc
+        ? [{ name: 'StampDesk 加密备份', extensions: ['sdbundle.enc', 'enc'] }]
+        : [{ name: 'JSON 备份文件', extensions: ['json'] }],
     })
     if (result.canceled || !result.filePath) return null
     const bundle: StampBundle = {
@@ -393,27 +432,49 @@ export function registerIpcHandlers(): void {
       stamps: await storageService.loadStamps(),
       templates: await storageService.listTemplates(),
     }
-    await fs.writeFile(result.filePath, JSON.stringify(bundle, null, 2), 'utf-8')
+    const rawJson = JSON.stringify(bundle, null, 2)
+    if (useEnc) {
+      const envelope = encryptBundleJson(rawJson, password!)
+      await fs.writeFile(result.filePath, JSON.stringify(envelope, null, 2), 'utf-8')
+    } else {
+      await fs.writeFile(result.filePath, rawJson, 'utf-8')
+    }
     return result.filePath
   })
 
-  /** 【FEAT-07】选择备份文件 */
+  /** 【FEAT-07 / FEAT-72】选择备份文件（支持 .sdbundle.enc 与 .json） */
   ipcMain.handle(IpcChannels.SELECT_BUNDLE, async () => {
     const mainWindow = getMainWindow()
     if (!mainWindow) return null
     const result = await dialog.showOpenDialog(mainWindow, {
       title: '选择备份文件',
-      filters: [{ name: 'JSON 备份文件', extensions: ['json'] }],
+      filters: [
+        { name: 'StampDesk 备份文件', extensions: ['enc', 'json'] },
+      ],
       properties: ['openFile'],
     })
     if (result.canceled) return null
     return result.filePaths[0]
   })
 
-  /** 【FEAT-07】合并导入备份（按 ID 去重） */
-  ipcMain.handle(IpcChannels.IMPORT_BUNDLE, async (_event, filePath: string) => {
+  /** 【FEAT-72】检测备份文件是否为加密信封 */
+  ipcMain.handle(IpcChannels.IS_BUNDLE_ENCRYPTED, async (_event, filePath: string) => {
     const content = await fs.readFile(filePath, 'utf-8')
-    const bundle = JSON.parse(content) as StampBundle
+    return isEncryptedBundleText(content)
+  })
+
+  /** 【FEAT-07 / FEAT-72】合并导入备份（自动识别加密包并按密码解密，按 ID 去重） */
+  ipcMain.handle(IpcChannels.IMPORT_BUNDLE, async (_event, filePath: string, password?: string) => {
+    const content = await fs.readFile(filePath, 'utf-8')
+    let bundleJson = content
+    if (isEncryptedBundleText(content)) {
+      if (!password) {
+        throw new Error('该备份文件已加密，请输入解密密码')
+      }
+      const envelope = JSON.parse(content) as EncryptedBundleEnvelope
+      bundleJson = decryptBundleJson(envelope, password)
+    }
+    const bundle = JSON.parse(bundleJson) as StampBundle
     return storageService.importBundle(bundle)
   })
 

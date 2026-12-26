@@ -30,6 +30,8 @@ export interface DynamicRenderContext {
   indexOffset?: number
   /** 求值日期（默认当天） */
   date?: Date
+  /** 【FEAT-70】CSV 合并导入的自定义变量表（列名 → 值） */
+  customVars?: Record<string, string>
 }
 
 function pad2(n: number): string {
@@ -72,6 +74,7 @@ export function resolveQrTemplate(
   const pageCountStr = String(ctx.pageCount ?? 1)
 
   const replacements: Record<string, string> = {
+    ...(ctx.customVars || {}),
     fileName: rawName,
     date: dateStr,
     datetime: dateTimeStr,
@@ -83,9 +86,8 @@ export function resolveQrTemplate(
     DD: pad2(date.getDate()),
   }
 
-  return template.replace(
-    /\{(fileName|date|datetime|serial|sha256_16|pageCount|YYYY|MM|DD)\}/g,
-    (_, key: string) => replacements[key]
+  return template.replace(/\{([^{}]+)\}/g, (match, key: string) =>
+    Object.prototype.hasOwnProperty.call(replacements, key) ? replacements[key] : match
   )
 }
 

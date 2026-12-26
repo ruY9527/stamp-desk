@@ -280,6 +280,26 @@ export function StampOverlay({
           </div>
         )}
 
+        {/* 【FEAT-69】页码规则角标（非 exact 时显示） */}
+        {stamp.pageRule && stamp.pageRule.type !== 'exact' && (
+          <div
+            className="absolute bottom-0.5 left-0.5 px-1 py-0.5 bg-indigo-600/90 text-white text-[9px] leading-none rounded shadow pointer-events-none select-none"
+            title="模板页码规则"
+          >
+            {stamp.pageRule.type === 'all'
+              ? '全篇'
+              : stamp.pageRule.type === 'last'
+                ? '末页'
+                : stamp.pageRule.type === 'odd'
+                  ? '奇页'
+                  : stamp.pageRule.type === 'even'
+                    ? '偶页'
+                    : stamp.pageRule.type === 'lastOffset'
+                      ? `倒数${stamp.pageRule.offset + 1}页`
+                      : `${stamp.pageRule.start}-${stamp.pageRule.end}页`}
+          </div>
+        )}
+
         {/* 【FEAT-04】自由旋转手柄：位于印章正上方（锁定时隐藏） */}
         {selected && !isLocked && (
           <div

@@ -32,6 +32,7 @@ import {
   Layers,
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
+import type { PageRule } from '@shared/index'
 import { useI18n } from '../hooks/useI18n'
 import { buildStampGroupFromSelection } from '../../../core/stampGroup'
 import { generateId } from '../utils/file'
@@ -66,6 +67,7 @@ export function PropertyBar() {
   const pageStamps = useStampStore((s) => s.pageStamps)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
   const updateSelectedStamp = useStampStore((s) => s.updateSelectedStamp)
+  const updateSelectedStampPageRule = useStampStore((s) => s.updateSelectedStampPageRule)
   const updateSelectedStampsBatch = useStampStore((s) => s.updateSelectedStampsBatch)
   const alignSelectedStamps = useStampStore((s) => s.alignSelectedStamps)
   const distributeSelectedStamps = useStampStore((s) => s.distributeSelectedStamps)
@@ -533,6 +535,78 @@ export function PropertyBar() {
               {pos.locked ? <Lock size={13} /> : <Unlock size={13} />}
               {pos.locked ? '已锁定' : '锁定'}
             </button>
+          </div>
+
+          {/* 【FEAT-69】落章页码规则（保存模板后适配任意页数 PDF） */}
+          <div className="flex items-center gap-1 border-l border-gray-200 dark:border-border pl-3">
+            <span className="text-gray-500">规则</span>
+            <select
+              disabled={!!pos.locked}
+              value={selected?.pageRule?.type || 'exact'}
+              onChange={(e) => {
+                const v = e.target.value
+                if (v === 'exact') {
+                  updateSelectedStampPageRule(undefined)
+                } else if (v === 'range') {
+                  const cur = selected?.pageRule?.type === 'range' ? selected.pageRule : null
+                  updateSelectedStampPageRule({
+                    type: 'range',
+                    start: cur?.start ?? 1,
+                    end: cur?.end ?? 1,
+                  })
+                } else if (v === 'all' || v === 'last' || v === 'odd' || v === 'even') {
+                  updateSelectedStampPageRule({ type: v } as PageRule)
+                }
+              }}
+              title="设置此印章的跨文档落章页码规则（保存为模板后生效）"
+              className="border border-gray-200 dark:border-border dark:bg-secondary rounded px-1.5 py-1 text-xs disabled:opacity-40"
+            >
+              <option value="exact">仅当前页</option>
+              <option value="all">全部页</option>
+              <option value="last">末页</option>
+              <option value="odd">奇数页</option>
+              <option value="even">偶数页</option>
+              <option value="range">指定范围</option>
+            </select>
+            {selected?.pageRule?.type === 'range' && (
+              <span className="flex items-center gap-0.5 text-gray-500">
+                <input
+                  type="number"
+                  min={1}
+                  disabled={!!pos.locked}
+                  value={selected.pageRule.start}
+                  onChange={(e) => {
+                    const start = Math.max(1, Math.round(Number(e.target.value) || 1))
+                    const curEnd = selected.pageRule?.type === 'range' ? selected.pageRule.end : start
+                    updateSelectedStampPageRule({
+                      type: 'range',
+                      start,
+                      end: Math.max(start, curEnd),
+                    })
+                  }}
+                  className="w-11 border border-gray-200 dark:border-border dark:bg-secondary rounded px-1 py-0.5 text-xs"
+                  title="起始页（从 1 开始）"
+                />
+                <span>-</span>
+                <input
+                  type="number"
+                  min={1}
+                  disabled={!!pos.locked}
+                  value={selected.pageRule.end}
+                  onChange={(e) => {
+                    const end = Math.max(1, Math.round(Number(e.target.value) || 1))
+                    const curStart = selected.pageRule?.type === 'range' ? selected.pageRule.start : 1
+                    updateSelectedStampPageRule({
+                      type: 'range',
+                      start: Math.min(curStart, end),
+                      end,
+                    })
+                  }}
+                  className="w-11 border border-gray-200 dark:border-border dark:bg-secondary rounded px-1 py-0.5 text-xs"
+                  title="结束页（从 1 开始）"
+                />
+              </span>
+            )}
           </div>
 
           {/* 【FEAT-04】复制到多页 */}

@@ -10,6 +10,13 @@
  * 所有函数均为纯函数（只依赖 DOM Canvas / ImageData），便于测试与复用。
  */
 
+import {
+  hexToRgb,
+  deterministicNoise,
+  normalizeInkFilterOptions,
+  type InkFilterOptions,
+} from '../../../core/inkFilter'
+
 export type CutoutMode = 'red' | 'blue' | 'white'
 
 export interface CutoutOptions {
@@ -85,6 +92,61 @@ export function applyCutout(image: ImageData, options: CutoutOptions): ImageData
         data[i] = Math.max(0, Math.min(255, Math.round(luminance + (r - luminance) * saturation)))
         data[i + 1] = Math.max(0, Math.min(255, Math.round(luminance + (g - luminance) * saturation)))
         data[i + 2] = Math.max(0, Math.min(255, Math.round(luminance + (b - luminance) * saturation)))
+      }
+    }
+  }
+  return image
+}
+
+/**
+ * 【FEAT-68】印泥提纯调色与纸纹做旧滤镜（原地修改 ImageData）
+ * - tintStrength > 0：将非透明像素按保留原亮度差的方式向 targetHex 提纯染色，消除偏灰/偏暗扫描色偏
+ * - agedAmount > 0：基于确定性伪随机网格叠加纸张纤维微漏墨斑点，模拟实体红泥印章盖在纸面的质感
+ */
+export function applyInkFilterToImageData(
+  image: ImageData,
+  rawOptions: InkFilterOptions
+): ImageData {
+  const opts = normalizeInkFilterOptions(rawOptions)
+  if (!opts.targetHex && opts.agedAmount <= 0) return image
+
+  const targetRgb = opts.targetHex ? hexToRgb(opts.targetHex) : null
+  const { width, height, data } = image
+  const tint = opts.tintStrength
+  const aged = opts.agedAmount
+  const seed = opts.seed ?? 1337
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4
+      const alpha = data[idx + 3]
+      if (alpha === 0) continue
+
+      if (targetRgb && tint > 0) {
+        const r = data[idx]
+        const g = data[idx + 1]
+        const b = data[idx + 2]
+        // 保留微弱明暗层次（0.72~1.05）避免变死板纯色块
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+        const shade = 0.78 + Math.min(0.24, lum * 0.28)
+        const tr = Math.min(255, Math.round(targetRgb.r * shade))
+        const tg = Math.min(255, Math.round(targetRgb.g * shade))
+        const tb = Math.min(255, Math.round(targetRgb.b * shade))
+        data[idx] = Math.round(r + (tr - r) * tint)
+        data[idx + 1] = Math.round(g + (tg - g) * tint)
+        data[idx + 2] = Math.round(b + (tb - b) * tint)
+      }
+
+      if (aged > 0) {
+        // 双频纸纹噪点：细颗粒 + 2px 粗斑点，形成自然漏墨感
+        const nFine = deterministicNoise(x, y, seed)
+        const nCoarse = deterministicNoise(x >> 1, y >> 1, seed + 97)
+        const n = nFine * 0.55 + nCoarse * 0.45
+        const threshold = aged * 0.48
+        if (n < threshold) {
+          const factor = Math.max(0.08, n / Math.max(0.01, threshold))
+          data[idx + 3] = Math.round(alpha * factor)
+        }
       }
     }
   }

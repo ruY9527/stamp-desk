@@ -9,11 +9,13 @@ import { Check, X } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import {
   applyCutout,
+  applyInkFilterToImageData,
   DEFAULT_CUTOUT_OPTIONS,
   findContentBounds,
   type CutoutMode,
   type CutoutOptions,
 } from '../utils/imageProcess'
+import { INK_COLOR_PRESETS, type InkFilterOptions } from '../../../core/inkFilter'
 import { generateId } from '../utils/file'
 import { toast } from './Toast'
 
@@ -39,6 +41,13 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
   const setStampConfigs = useStampStore((s) => s.setStampConfigs)
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const [options, setOptions] = useState<CutoutOptions>(DEFAULT_CUTOUT_OPTIONS)
+  const [skipCutout, setSkipCutout] = useState(false)
+  const [inkFilter, setInkFilter] = useState<InkFilterOptions>({
+    targetHex: '',
+    tintStrength: 0.85,
+    agedAmount: 0,
+    seed: 1337,
+  })
   const [resultUrl, setResultUrl] = useState<string>('')
   const [resultSize, setResultSize] = useState({ width: 0, height: 0 })
   const [sourceUrl, setSourceUrl] = useState<string>('')
@@ -48,6 +57,8 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
   useEffect(() => {
     if (!source) return
     setOptions({ ...DEFAULT_CUTOUT_OPTIONS })
+    setSkipCutout(false)
+    setInkFilter({ targetHex: '', tintStrength: 0.85, agedAmount: 0, seed: 1337 })
     setSourceUrl(`data:${source.mimeType};base64,${source.base64}`)
   }, [source])
 
@@ -76,7 +87,11 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
         canvas.height = img.naturalHeight
         const ctx = canvas.getContext('2d')!
         ctx.drawImage(img, 0, 0)
-        const imageData = applyCutout(ctx.getImageData(0, 0, canvas.width, canvas.height), options)
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+        if (!skipCutout) {
+          applyCutout(imageData, options)
+        }
+        applyInkFilterToImageData(imageData, inkFilter)
         ctx.putImageData(imageData, 0, 0)
 
         if (options.autoTrim) {
@@ -108,7 +123,7 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
     }
     void run()
     return () => { cancelled = true }
-  }, [source, sourceUrl, options])
+  }, [source, sourceUrl, options, skipCutout, inkFilter])
 
   if (!source) return null
 
@@ -146,7 +161,7 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
       <div className="bg-white rounded-xl shadow-2xl w-[860px] max-w-[95vw] max-h-[92vh] overflow-auto" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between px-5 py-3 border-b border-gray-200">
-          <h2 className="text-base font-semibold">印章抠图去白底</h2>
+          <h2 className="text-base font-semibold">印章抠图与印泥仿真调色</h2>
           <button onClick={onClose} className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"><X size={18} /></button>
         </div>
 
@@ -189,6 +204,72 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
             <input type="checkbox" checked={options.autoTrim} onChange={(e) => patch({ autoTrim: e.target.checked })} />
             自动裁剪透明边距
           </label>
+          <label className="flex items-center gap-2 text-xs text-gray-600 self-end">
+            <input type="checkbox" checked={skipCutout} onChange={(e) => setSkipCutout(e.target.checked)} />
+            已是透明 PNG（跳过抠图，仅调色/做旧）
+          </label>
+        </div>
+
+        {/* 【FEAT-68】印泥提纯与纸纹做旧 */}
+        <div className="px-5 pb-4 pt-3 border-t border-gray-100">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-medium text-gray-700">印泥提纯与纸纹做旧（可选）</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setInkFilter((f) => ({ ...f, targetHex: '' }))}
+                className={`px-2 py-0.5 rounded text-[11px] border ${
+                  !inkFilter.targetHex
+                    ? 'border-blue-500 bg-blue-50 text-blue-600'
+                    : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                保持原色
+              </button>
+              {INK_COLOR_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => setInkFilter((f) => ({ ...f, targetHex: preset.hex }))}
+                  className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 ${
+                    inkFilter.targetHex === preset.hex
+                      ? 'border-blue-500 bg-blue-50 text-blue-600'
+                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                  }`}
+                >
+                  <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: preset.hex }} />
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-x-6 gap-y-2">
+            <label className="text-xs text-gray-600">
+              提纯染色强度 {Math.round((inkFilter.tintStrength ?? 0.85) * 100)}%
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                disabled={!inkFilter.targetHex}
+                value={inkFilter.tintStrength ?? 0.85}
+                onChange={(e) => setInkFilter((f) => ({ ...f, tintStrength: Number(e.target.value) }))}
+                className="block w-full mt-1.5 disabled:opacity-40"
+              />
+            </label>
+            <label className="text-xs text-gray-600">
+              纸纹微漏墨做旧 {Math.round((inkFilter.agedAmount ?? 0) * 100)}%
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={inkFilter.agedAmount ?? 0}
+                onChange={(e) => setInkFilter((f) => ({ ...f, agedAmount: Number(e.target.value) }))}
+                className="block w-full mt-1.5"
+              />
+            </label>
+          </div>
         </div>
 
         <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-200">

@@ -27,6 +27,9 @@ const CommandPalette = lazy(() =>
 const TemplateImportMapModal = lazy(() =>
   import('./components/TemplateImportMapModal').then((m) => ({ default: m.TemplateImportMapModal }))
 )
+const PdfComparePane = lazy(() =>
+  import('./components/PdfComparePane').then((m) => ({ default: m.PdfComparePane }))
+)
 
 /**
  * 应用主组件
@@ -50,6 +53,9 @@ export default function App() {
   // 【FEAT-63】全局快捷命令面板（Ctrl/Cmd + K）与拖拽导入单模板分享包
   const [showCommandPalette, setShowCommandPalette] = useState(false)
   const [droppedTemplatePkg, setDroppedTemplatePkg] = useState<SharedTemplatePackage | null>(null)
+  // 【FEAT-71】双文档并排对比模式
+  const [compareMode, setCompareMode] = useState(false)
+  const [compareTabId, setCompareTabId] = useState<string | null>(null)
   const { toggle: toggleLocale } = useI18n()
   const { mode: themeMode, setMode: setThemeMode } = useTheme()
 
@@ -345,8 +351,12 @@ export default function App() {
       {/* 顶部工具栏 */}
       <Toolbar />
 
-      {/* 【FEAT-37/38】多标签页与跨文档布局复制栏 */}
-      <TabBar onOpenNewPdf={async (fp, fn) => { await openPdfFile(fp, fn) }} />
+      {/* 【FEAT-37/38/71】多标签页、并排对比与跨文档布局复制栏 */}
+      <TabBar
+        onOpenNewPdf={async (fp, fn) => { await openPdfFile(fp, fn) }}
+        compareMode={compareMode && tabs.length >= 2}
+        onToggleCompare={() => setCompareMode((v) => !v)}
+      />
 
       {/* 【FEAT-33】未导出草稿自动恢复提示横幅 */}
       {pendingDraft && !pdfFile && (
@@ -387,10 +397,21 @@ export default function App() {
               {/* 【FEAT-02/04】选中印章时的属性栏（mm 尺寸/透明度/旋转/复制多页） */}
               <PropertyBar />
               <div className="flex-1 flex overflow-hidden min-h-0">
-                {/* 【FEAT-11】缩略图侧栏 + 主预览 */}
+                {/* 【FEAT-11】缩略图侧栏 + 主预览 + 【FEAT-71】并排对比窗格 */}
                 <PageThumbnails />
-                <div className="flex-1 min-w-0 flex flex-col">
-                  <PdfPreview />
+                <div className="flex-1 min-w-0 flex overflow-hidden">
+                  <div className="flex-1 min-w-0 flex flex-col">
+                    <PdfPreview />
+                  </div>
+                  {compareMode && tabs.length >= 2 && (
+                    <Suspense fallback={null}>
+                      <PdfComparePane
+                        compareTabId={compareTabId}
+                        onSelectCompareTab={setCompareTabId}
+                        onClose={() => setCompareMode(false)}
+                      />
+                    </Suspense>
+                  )}
                 </div>
               </div>
             </>

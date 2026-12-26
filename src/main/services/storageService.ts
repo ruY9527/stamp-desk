@@ -291,6 +291,11 @@ function normalizePrefLocale(raw: unknown): AppPrefs['locale'] {
   return undefined
 }
 
+function normalizeAfterExportAction(raw: unknown): AppPrefs['afterExportAction'] {
+  if (raw === 'none' || raw === 'reveal' || raw === 'open') return raw
+  return undefined
+}
+
 /** 【FEAT-22】读取应用偏好，缺失字段用默认值兜底（向后兼容旧版本无此文件） */
 export async function loadAppPrefs(): Promise<AppPrefs> {
   const fallback: AppPrefs = { minimizeToTray: false, trayPrompted: false, openAtLogin: false }
@@ -298,29 +303,36 @@ export async function loadAppPrefs(): Promise<AppPrefs> {
     const content = await fs.readFile(getAppPrefsPath(), 'utf-8')
     const parsed = JSON.parse(content) as Partial<AppPrefs>
     const locale = normalizePrefLocale(parsed.locale)
+    const afterExportAction = normalizeAfterExportAction(parsed.afterExportAction)
     return {
       minimizeToTray: parsed.minimizeToTray === true,
       trayPrompted: parsed.trayPrompted === true,
       openAtLogin: parsed.openAtLogin === true,
       ...(locale ? { locale } : {}),
+      ...(afterExportAction ? { afterExportAction } : {}),
     }
   } catch {
     return fallback
   }
 }
 
-/** 【FEAT-22/33/40】保存应用偏好（串行队列内读-改-写，保留 locale 语言偏好） */
+/** 【FEAT-22/33/40/75】保存应用偏好（串行队列内读-改-写，保留 locale 与 afterExportAction） */
 export async function saveAppPrefs(patch: Partial<AppPrefs>): Promise<AppPrefs> {
   const filePath = getAppPrefsPath()
   return enqueuePathWrite(filePath, async () => {
     const current = await loadAppPrefs()
     const nextLocale =
       patch.locale !== undefined ? normalizePrefLocale(patch.locale) : current.locale
+    const nextAfterExport =
+      patch.afterExportAction !== undefined
+        ? normalizeAfterExportAction(patch.afterExportAction)
+        : current.afterExportAction
     const next: AppPrefs = {
       minimizeToTray: patch.minimizeToTray ?? current.minimizeToTray,
       trayPrompted: patch.trayPrompted ?? current.trayPrompted,
       openAtLogin: patch.openAtLogin ?? current.openAtLogin,
       ...(nextLocale ? { locale: nextLocale } : {}),
+      ...(nextAfterExport ? { afterExportAction: nextAfterExport } : {}),
     }
     try {
       await atomicWriteFile(filePath, JSON.stringify(next, null, 2))

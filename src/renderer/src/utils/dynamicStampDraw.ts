@@ -114,7 +114,7 @@ export function drawRichTextStampToPng(
   ctxData: DynamicRenderContext = {}
 ): RenderedStampImage {
   const date = ctxData.date ?? new Date()
-  const resolved = formatTextStampContent(spec.text, date, ctxData.fileName)
+  const resolved = formatTextStampContent(spec.text, date, ctxData.fileName, ctxData.customVars)
   const lines = (resolved || ' ').split(/\r?\n/)
   const scale = 2
   const fontSize = Math.max(12, Math.min(96, spec.fontSize || 36))
@@ -303,10 +303,17 @@ export function previewDynamicStampText(
       date: ctxData?.date ?? date,
     })
   }
-  return resolveDynamicStampText(spec, indexOffset, date, ctxData?.fileName, {
-    pageIndex: ctxData?.pageIndex,
-    totalPages: ctxData?.pageCount,
-  })
+  return resolveDynamicStampText(
+    spec,
+    indexOffset,
+    date,
+    ctxData?.fileName,
+    {
+      pageIndex: ctxData?.pageIndex,
+      totalPages: ctxData?.pageCount,
+    },
+    ctxData?.customVars
+  )
 }
 
 /** 数据源：静态章直接用缓存图，动态章按需重绘 */

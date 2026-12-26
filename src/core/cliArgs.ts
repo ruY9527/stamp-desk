@@ -10,7 +10,7 @@
  *   版本：  StampDesk --version | -v
  */
 
-export type CliMode = 'gui' | 'run' | 'batch' | 'list-templates' | 'help' | 'version' | 'error'
+export type CliMode = 'gui' | 'run' | 'batch' | 'verify' | 'list-templates' | 'help' | 'version' | 'error'
 
 export interface CliParsedArgs {
   mode: CliMode
@@ -20,6 +20,10 @@ export interface CliParsedArgs {
   outputDir?: string
   template?: string
   rules?: string
+  /** 【FEAT-74】CSV 变量合并文件路径 */
+  varsCsv?: string
+  /** 【FEAT-74】待验签的 PDF 文件或目录路径 */
+  verifyTarget?: string
   cert?: string
   /** 证书密码所在的环境变量名（严禁直接通过命令行明文传密码） */
   passwordEnv?: string
@@ -41,18 +45,21 @@ export interface CliParsedArgs {
   error?: string
 }
 
-export const CLI_HELP_TEXT = `StampDesk CLI (v1.7.0) - Headless PDF Stamping
+export const CLI_HELP_TEXT = `StampDesk CLI (v1.8.0) - Headless PDF Stamping & Verification
 
 Usage:
   Single:    StampDesk --cli --input <file.pdf> --template <id-or-name> --output <out.pdf> [options]
   Batch:     StampDesk --cli --input-dir <dir> --template <id-or-name> --output-dir <dir> [options]
+  Verify:    StampDesk --cli --verify <file-or-dir> [--json]
   Templates: StampDesk --cli --list-templates [--json]
 
 Options:
   --cli                     Enable headless CLI mode (no GUI window)
+  --verify <path>           Verify PKCS#7 signatures & audit ledger for a PDF or directory
   --list-templates          List all available saved templates and exit
   --dry-run                 Simulate stamping/routing without writing files
   --strip-metadata          Strip sensitive PDF metadata (Author/Keywords/Creator)
+  --vars-csv <path>         Optional CSV file for per-document custom variables
   --input, -i <path>        Input PDF file path (single mode)
   --output, -o <path>       Output PDF file path (single mode)
   --input-dir <dir>         Input directory containing PDFs (batch mode)
@@ -77,9 +84,11 @@ const VALID_CONFLICTS = new Set(['rename', 'overwrite', 'skip'])
 
 const KNOWN_OPTIONS = new Set([
   '--cli',
+  '--verify',
   '--list-templates',
   '--dry-run',
   '--strip-metadata',
+  '--vars-csv',
   '--flatten',
   '--json',
   '--help',
@@ -112,6 +121,7 @@ export function hasCliFlag(argv: string[]): boolean {
     .some(
       (a) =>
         a === '--cli' ||
+        a === '--verify' ||
         a === '--list-templates' ||
         a === '--help' ||
         a === '-h' ||
@@ -144,7 +154,8 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
   }
 
   const listTemplatesRequested = args.includes('--list-templates')
-  const cliRequested = args.includes('--cli') || listTemplatesRequested
+  const verifyRequested = args.includes('--verify')
+  const cliRequested = args.includes('--cli') || listTemplatesRequested || verifyRequested
   const isMissingValue = (next: string | undefined): boolean =>
     !next || KNOWN_OPTIONS.has(next)
 
@@ -203,6 +214,18 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
       const next = args[++i]
       if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --rules' }
       result.rules = next
+      continue
+    }
+    if (token === '--vars-csv') {
+      const next = args[++i]
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --vars-csv' }
+      result.varsCsv = next
+      continue
+    }
+    if (token === '--verify') {
+      const next = args[++i]
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --verify' }
+      result.verifyTarget = next
       continue
     }
     if (token === '--cert') {
@@ -273,6 +296,13 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
 
   if (listTemplatesRequested) {
     return { ...result, mode: 'list-templates' }
+  }
+
+  if (verifyRequested) {
+    if (!result.verifyTarget) {
+      return { ...result, mode: 'error', error: 'Missing value for --verify' }
+    }
+    return { ...result, mode: 'verify' }
   }
 
   if (!result.template) {

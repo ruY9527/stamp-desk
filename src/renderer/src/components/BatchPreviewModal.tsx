@@ -25,10 +25,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 interface BatchPreviewModalProps {
   task: BatchTask
   indexOffset: number
+  /** 【FEAT-70】可选 CSV 合并变量 */
+  customVars?: Record<string, string>
   onClose: () => void
 }
 
-export function BatchPreviewModal({ task, indexOffset, onClose }: BatchPreviewModalProps) {
+export function BatchPreviewModal({ task, indexOffset, customVars, onClose }: BatchPreviewModalProps) {
   const templates = useStampStore((s) => s.templates)
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -82,6 +84,7 @@ export function BatchPreviewModal({ task, indexOffset, onClose }: BatchPreviewMo
           sha256,
           indexOffset,
           date: new Date(),
+          customVars,
         }
 
         let stamps: StampItem[] = []

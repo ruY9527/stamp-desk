@@ -391,6 +391,11 @@ export enum IpcChannels {
   LIST_WATCH_FAILED = 'list-watch-failed',
   REQUEUE_WATCH_FAILED = 'requeue-watch-failed',
   CLEAR_WATCH_FAILED = 'clear-watch-failed',
+  /** 【FEAT-70/72/75】CSV 选择、文本读取、加密备份探测、系统默认打开文件 */
+  SELECT_CSV = 'select-csv',
+  READ_TEXT_FILE = 'read-text-file',
+  IS_BUNDLE_ENCRYPTED = 'is-bundle-encrypted',
+  OPEN_FILE_PATH = 'open-file-path',
 }
 
 /** 轻量 PDF 元数据【BUG-09】 */
@@ -443,12 +448,20 @@ export interface ElectronAPI {
   saveStamps: (stamps: StampConfig[]) => Promise<boolean>
   /** 加载印章库 */
   loadStamps: () => Promise<StampConfig[]>
-  /** 【FEAT-07】导出全部印章库+模板为 JSON 备份文件，返回保存路径 */
-  exportBundle: () => Promise<string | null>
+  /** 【FEAT-07/72】导出全部印章库+模板为 JSON 或加密备份文件（传 password 时生成 AES-256-GCM .sdbundle.enc） */
+  exportBundle: (password?: string) => Promise<string | null>
   /** 【FEAT-07】选择备份文件，返回文件路径 */
   selectBundle: () => Promise<string | null>
-  /** 【FEAT-07】从备份文件合并导入（按 ID 去重），返回导入统计 */
-  importBundle: (filePath: string) => Promise<{ stamps: number; templates: number }>
+  /** 【FEAT-07/72】从备份文件合并导入（加密备份需传 password） */
+  importBundle: (filePath: string, password?: string) => Promise<{ stamps: number; templates: number }>
+  /** 【FEAT-72】探测备份文件是否为加密信封格式 */
+  isBundleEncrypted: (filePath: string) => Promise<boolean>
+  /** 【FEAT-70】选择 CSV 变量表文件 */
+  selectCsv: () => Promise<string | null>
+  /** 【FEAT-70】读取 UTF-8 文本文件（供 CSV 合并导入使用） */
+  readTextFile: (filePath: string) => Promise<string>
+  /** 【FEAT-75】用系统默认应用打开指定本地文件 */
+  openFilePath: (filePath: string) => Promise<void>
   /** 【FEAT-08】选择输出目录 */
   selectDirectory: () => Promise<string | null>
   /** 【FEAT-09】递归扫描目录下的 PDF（绝对路径数组，去重） */
@@ -706,6 +719,8 @@ export interface AppPrefs {
   openAtLogin?: boolean
   /** 【FEAT-40】客户端界面语言 */
   locale?: 'zh-CN' | 'en-US'
+  /** 【FEAT-75】单文件导出完成后的默认动作：none | reveal(定位) | open(打开) */
+  afterExportAction?: 'none' | 'reveal' | 'open'
 }
 
 /** 【FEAT-33】最近打开的 PDF 文档 */

@@ -113,15 +113,34 @@ const electronAPI: ElectronAPI = {
   /** 加载印章库 */
   loadStamps: () => ipcRenderer.invoke(IpcChannels.LOAD_STAMPS),
 
-  /** 【FEAT-07】导出备份 */
-  exportBundle: () => ipcRenderer.invoke(IpcChannels.EXPORT_BUNDLE) as Promise<string | null>,
+  /** 【FEAT-07/72】导出备份（可选传口令生成 AES-256-GCM 加密备份 .sdbundle.enc） */
+  exportBundle: (password?: string) =>
+    ipcRenderer.invoke(IpcChannels.EXPORT_BUNDLE, password) as Promise<string | null>,
 
   /** 【FEAT-07】选择备份文件 */
   selectBundle: () => ipcRenderer.invoke(IpcChannels.SELECT_BUNDLE) as Promise<string | null>,
 
-  /** 【FEAT-07】合并导入备份 */
-  importBundle: (filePath: string) =>
-    ipcRenderer.invoke(IpcChannels.IMPORT_BUNDLE, filePath) as Promise<{ stamps: number; templates: number }>,
+  /** 【FEAT-07/72】合并导入备份（加密包需传口令） */
+  importBundle: (filePath: string, password?: string) =>
+    ipcRenderer.invoke(IpcChannels.IMPORT_BUNDLE, filePath, password) as Promise<{
+      stamps: number
+      templates: number
+    }>,
+
+  /** 【FEAT-72】探测备份文件是否加密 */
+  isBundleEncrypted: (filePath: string) =>
+    ipcRenderer.invoke(IpcChannels.IS_BUNDLE_ENCRYPTED, filePath) as Promise<boolean>,
+
+  /** 【FEAT-70】选择 CSV 变量表文件 */
+  selectCsv: () => ipcRenderer.invoke(IpcChannels.SELECT_CSV) as Promise<string | null>,
+
+  /** 【FEAT-70】读取 UTF-8 文本文件 */
+  readTextFile: (filePath: string) =>
+    ipcRenderer.invoke(IpcChannels.READ_TEXT_FILE, filePath) as Promise<string>,
+
+  /** 【FEAT-75】用系统默认程序打开本地文件 */
+  openFilePath: (filePath: string) =>
+    ipcRenderer.invoke(IpcChannels.OPEN_FILE_PATH, filePath) as Promise<void>,
 
   /** 【FEAT-08】选择输出目录 */
   selectDirectory: () => ipcRenderer.invoke(IpcChannels.SELECT_DIRECTORY) as Promise<string | null>,

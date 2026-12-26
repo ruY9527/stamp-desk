@@ -15,6 +15,7 @@ import { CLI_HELP_TEXT, type CliParsedArgs } from '../core/cliArgs'
 import { resolvePageRule } from '../core/pageRules'
 import { matchTemplateByFileName } from '../core/batchRouter'
 import { resolveConflictPath } from '../core/batchOutput'
+import { parseCsvVarTable, resolveRowVarsForFile, type CsvVarTable } from '../core/csvMerge'
 import * as storageService from './services/storageService'
 import * as pdfService from './services/pdfService'
 import type { StampDrawItem, CrossPageDrawItem } from './services/pdfService'
@@ -100,6 +101,7 @@ interface ProcessOneParams {
   signReason?: string
   signLocation?: string
   stripMetadata?: boolean
+  customVars?: Record<string, string>
 }
 
 async function processSingleFile(params: ProcessOneParams): Promise<{
@@ -124,6 +126,7 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
     signReason,
     signLocation,
     stripMetadata,
+    customVars,
   } = params
   const meta = await pdfService.getPdfMeta(inputPath)
   const fileName = path.basename(inputPath)
@@ -154,6 +157,7 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
       sha256: sourceSha,
       indexOffset,
       date: new Date(),
+      customVars,
     })
   }
 
@@ -301,6 +305,85 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
     return 0
   }
 
+  // 【FEAT-74】CLI 批量/单文件验签模式（--verify <file-or-dir>）
+  if (parsed.mode === 'verify') {
+    const targetPath = path.resolve(parsed.verifyTarget!)
+    if (!fs.existsSync(targetPath)) {
+      const msg = `Verify target not found: ${targetPath}`
+      writeOutput(parsed.json, { ok: false, error: msg }, `Error: ${msg}`, true)
+      return 1
+    }
+    const stat = await fs.promises.stat(targetPath)
+    let pdfPaths: string[] = []
+    if (stat.isDirectory()) {
+      const entries = await fs.promises.readdir(targetPath, { withFileTypes: true })
+      pdfPaths = entries
+        .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.pdf'))
+        .map((e) => path.join(targetPath, e.name))
+        .sort()
+    } else {
+      pdfPaths = [targetPath]
+    }
+    const results: Array<{
+      file: string
+      status: string
+      signatureCount: number
+      validCount: number
+      tamperedCount: number
+      sha256: string
+      signatures: Array<{ signer: string; valid: boolean; reason?: string; signedAt?: string }>
+    }> = []
+    let verifiedFiles = 0
+    let warningFiles = 0
+    let tamperedFiles = 0
+    let unsignedFiles = 0
+    for (const file of pdfPaths) {
+      const report = await signatureService.verifyPdfSignatures(file)
+      if (report.overallStatus === 'verified') verifiedFiles++
+      else if (report.overallStatus === 'warning') warningFiles++
+      else if (report.overallStatus === 'tampered') tamperedFiles++
+      else if (report.overallStatus === 'unsigned') unsignedFiles++
+      results.push({
+        file,
+        status: report.overallStatus,
+        signatureCount: report.signatures.length,
+        validCount: report.signatures.filter((s) => s.integrityValid).length,
+        tamperedCount: report.signatures.filter((s) => !s.integrityValid).length,
+        sha256: report.fileSha256,
+        signatures: report.signatures.map((s) => ({
+          signer: s.signerCN || 'Unknown',
+          valid: s.integrityValid,
+          reason: s.reason,
+          signedAt: s.signingTime,
+        })),
+      })
+    }
+    const summaryText =
+      results.length === 0
+        ? `No PDF files found in ${targetPath}`
+        : [
+            ...results.map(
+              (r) =>
+                `[${r.status.toUpperCase()}] ${path.basename(r.file)} (sigs=${r.signatureCount}, valid=${r.validCount}, tampered=${r.tamperedCount})`
+            ),
+            `Verify summary: total=${results.length}, verified=${verifiedFiles}, warning=${warningFiles}, tampered=${tamperedFiles}, unsigned=${unsignedFiles}`,
+          ].join('\n')
+    writeOutput(
+      parsed.json,
+      {
+        ok: tamperedFiles === 0,
+        total: results.length,
+        verified: verifiedFiles,
+        warning: warningFiles,
+        tampered: tamperedFiles,
+        unsigned: unsignedFiles,
+        results,
+      },
+      summaryText
+    )
+    return tamperedFiles === 0 ? 0 : 1
+  }
+
   const templateRef = parsed.template!
   const certPath = parsed.cert ? path.resolve(parsed.cert) : undefined
   if (parsed.passwordEnv && process.env[parsed.passwordEnv] === undefined) {
@@ -338,6 +421,17 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
       const rawRules = await fs.promises.readFile(rulesPath, 'utf-8')
       const parsedRules = JSON.parse(rawRules)
       if (Array.isArray(parsedRules)) routingRules = parsedRules as BatchRoutingRule[]
+    }
+
+    // 【FEAT-70/74】加载 CSV 变量合并表（可选 --vars-csv）
+    let csvTable: CsvVarTable | null = null
+    if (parsed.varsCsv) {
+      const csvPath = path.resolve(parsed.varsCsv)
+      if (!fs.existsSync(csvPath)) {
+        throw new Error(`CSV file not found: ${csvPath}`)
+      }
+      const rawCsv = await fs.promises.readFile(csvPath, 'utf-8')
+      csvTable = parseCsvVarTable(rawCsv)
     }
 
     if (parsed.mode === 'run') {
@@ -381,6 +475,7 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
         signReason: parsed.signReason,
         signLocation: parsed.signLocation,
         stripMetadata: parsed.stripMetadata,
+        customVars: resolveRowVarsForFile(csvTable, path.basename(inputPath), 0),
       })
       writeOutput(
         parsed.json,
@@ -462,6 +557,8 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
           certPassword,
           signReason: parsed.signReason,
           signLocation: parsed.signLocation,
+          stripMetadata: parsed.stripMetadata,
+          customVars: resolveRowVarsForFile(csvTable, fileName, i),
         })
         succeeded++
         results.push({ ok: true, ...res })

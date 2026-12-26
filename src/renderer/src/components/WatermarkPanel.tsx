@@ -13,6 +13,16 @@ export function WatermarkPanel() {
   const watermark = useStampStore((s) => s.watermark)
   const setWatermark = useStampStore((s) => s.setWatermark)
   const [tilePreview, setTilePreview] = useState('')
+  const [gapXText, setGapXText] = useState(String(watermark.gapX))
+  const [gapYText, setGapYText] = useState(String(watermark.gapY))
+
+  useEffect(() => {
+    setGapXText(String(watermark.gapX))
+  }, [watermark.gapX])
+
+  useEffect(() => {
+    setGapYText(String(watermark.gapY))
+  }, [watermark.gapY])
 
   /** 配置变化时重新渲染单块水印 PNG 预览 */
   useEffect(() => {
@@ -128,8 +138,24 @@ export function WatermarkPanel() {
             type="number"
             min={80}
             max={800}
-            value={watermark.gapX}
-            onChange={(e) => patch({ gapX: Number(e.target.value) })}
+            value={gapXText}
+            onChange={(e) => {
+              const raw = e.target.value
+              setGapXText(raw)
+              if (raw.trim() === '') return
+              const v = Number(raw)
+              if (Number.isFinite(v) && v >= 80 && v <= 800) {
+                patch({ gapX: Math.round(v) })
+              }
+            }}
+            onBlur={() => {
+              const v = Number(gapXText)
+              const clamped = Number.isFinite(v) && gapXText.trim() !== ''
+                ? Math.min(800, Math.max(80, Math.round(v)))
+                : watermark.gapX || 260
+              setGapXText(String(clamped))
+              if (clamped !== watermark.gapX) patch({ gapX: clamped })
+            }}
             className="w-full border rounded px-2 py-1 text-sm mt-1"
           />
         </label>
@@ -139,8 +165,24 @@ export function WatermarkPanel() {
             type="number"
             min={60}
             max={800}
-            value={watermark.gapY}
-            onChange={(e) => patch({ gapY: Number(e.target.value) })}
+            value={gapYText}
+            onChange={(e) => {
+              const raw = e.target.value
+              setGapYText(raw)
+              if (raw.trim() === '') return
+              const v = Number(raw)
+              if (Number.isFinite(v) && v >= 60 && v <= 800) {
+                patch({ gapY: Math.round(v) })
+              }
+            }}
+            onBlur={() => {
+              const v = Number(gapYText)
+              const clamped = Number.isFinite(v) && gapYText.trim() !== ''
+                ? Math.min(800, Math.max(60, Math.round(v)))
+                : watermark.gapY || 180
+              setGapYText(String(clamped))
+              if (clamped !== watermark.gapY) patch({ gapY: clamped })
+            }}
             className="w-full border rounded px-2 py-1 text-sm mt-1"
           />
         </label>

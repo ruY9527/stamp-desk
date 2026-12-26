@@ -3,7 +3,7 @@
  * 点击「导出PDF」后弹出，统一配置增强选项并执行完整导出流水线：
  *  盖章 → 水印（渲染进程 Canvas PNG）→ 可选扁平化 → 可选数字签名 → 保存。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { X, Layers3, Droplets, ShieldCheck, FileSearch, Loader2, KeyRound } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { resolveStampsForExport } from './Toolbar'
@@ -11,6 +11,7 @@ import { renderWatermarkTile } from '../utils/watermarkDraw'
 import { rasterizePdfPages } from '../utils/pdfRasterize'
 import { buildStampedFilePath } from '../utils/file'
 import { FLATTEN_PRESETS, estimateFlattenedSizeKb } from '../../../core/pdfSplit'
+import { findLockedStampIds } from '../../../core/pinGuard'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 import { GenerateCertModal } from './GenerateCertModal'
@@ -36,6 +37,14 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
   const [verifying, setVerifying] = useState(false)
   const [showGenCert, setShowGenCert] = useState(false)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   /** 证书变更时清空已验证信息 */
   useEffect(() => {
@@ -69,11 +78,25 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
 
   /** 执行完整导出流水线 */
   const handleExport = async () => {
-    if (!pdfFile) return
-    // 【FEAT-27】若包含防伪二维码章，先计算源文件 SHA-256 注入 {sha256_16}
-    let sha256: string | undefined
+    if (!pdfFile || busy) return
     const state = useStampStore.getState()
-    const hasQr = state.stampConfigs.some((c) => c.dynamicSpec?.kind === 'qr')
+    // 【FEAT-35】纵深防御：导出前再次校验普通章与骑缝章引用的受 PIN 保护印章是否全部已解锁
+    const referencedIds = [
+      ...Object.values(state.pageStamps).flat().map((s) => s.stampConfigId),
+      ...state.crossPageStamps.map((c) => c.stampConfigId),
+    ]
+    const lockedIds = findLockedStampIds(referencedIds, state.stampConfigs, state.unlockedStampIds)
+    if (lockedIds.length > 0) {
+      const names = lockedIds
+        .map((id) => state.stampConfigs.find((c) => c.id === id)?.name || id)
+        .join('、')
+      toast.warning(`以下受 PIN 保护的印章尚未解锁，请先解锁后再导出：${names}`)
+      return
+    }
+    // 【FEAT-27】仅当实际使用的印章中包含防伪二维码章时计算源文件 SHA-256 注入 {sha256_16}
+    let sha256: string | undefined
+    const refIdSet = new Set(referencedIds)
+    const hasQr = state.stampConfigs.some((c) => refIdSet.has(c.id) && c.dynamicSpec?.kind === 'qr')
     if (hasQr) {
       try {
         sha256 = await window.electronAPI.hashPdfBytes(
@@ -88,7 +111,7 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
       pageCount: pdfFile.pageCount,
       sha256,
     })
-    if (stamps.length === 0 && crossPageStamps.length === 0 && !watermark.enabled) {
+    if (stamps.length === 0 && crossPageStamps.length === 0 && !(watermark.enabled && watermark.text.trim())) {
       toast.warning('请先放置印章、添加骑缝章或配置水印')
       return
     }
@@ -132,7 +155,8 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
           (r) => {
             void r
           },
-          jpegQuality
+          jpegQuality,
+          useStampStore.getState().pdfPassword
         )
         const options: FlattenOptions = { dpi, jpegQuality }
         bytes = await window.electronAPI.flattenPdf(pages, options)
@@ -153,13 +177,15 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
       const defaultName = stampedPath.split(/[/\\]/).pop() || 'output.pdf'
       const saved = await window.electronAPI.saveFile(bytes, defaultName)
       if (saved) {
-        // 【FEAT-23】单文件盖章成功 → 写入签章台账（SHA-256 由主进程计算）
-        const state = useStampStore.getState()
+        // 【FEAT-23】单文件盖章成功 → 写入签章台账（合并普通章与骑缝章名称）
+        const curState = useStampStore.getState()
         const stampNames = Array.from(
           new Set(
-            Object.values(state.pageStamps)
-              .flat()
-              .map((s) => state.stampConfigs.find((c) => c.id === s.stampConfigId)?.name || '')
+            [
+              ...Object.values(curState.pageStamps).flat().map((s) => s.stampConfigId),
+              ...curState.crossPageStamps.map((c) => c.stampConfigId),
+            ]
+              .map((id) => curState.stampConfigs.find((c) => c.id === id)?.name || '')
               .filter(Boolean)
           )
         )
@@ -205,12 +231,17 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
       }
       toast.error('导出失败：' + message)
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
+      onClick={() => {
+        if (!busy) onClose()
+      }}
+    >
       <div
         className="w-[520px] max-h-[88vh] overflow-auto bg-white dark:bg-card rounded-xl shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -218,7 +249,13 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
         {/* 标题栏 */}
         <div className="flex items-center justify-between px-5 py-3 border-b">
           <h2 className="text-base font-semibold">导出选项</h2>
-          <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-700">
+          <button
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onClose()
+            }}
+            className="p-1 text-gray-400 hover:text-gray-700 disabled:opacity-30"
+          >
             <X size={18} />
           </button>
         </div>

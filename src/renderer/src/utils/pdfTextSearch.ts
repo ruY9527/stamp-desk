@@ -34,16 +34,18 @@ export interface KeywordHit {
 }
 
 /**
- * 从单页提取按行拼接的文本。
- * transform 为 [a,b,c,d,e,f]：e=X 起点，f=Y 基线。
+ * 从单页提取按视觉行拼接的文本。
+ * 通过 viewport.convertToViewportPoint 统一映射到视觉视口坐标系（已应用 /Rotate 与 CropBox），
+ * 解决 90°/180°/270° 旋转页面同行拆散或倒序问题。
  */
 export async function extractPageLines(
   page: pdfjsLib.PDFPageProxy,
   pageIndex: number,
-  /** 同一行允许的 Y 偏差（pt），默认 3 */
+  /** 同一视觉行允许的 Y 偏差（pt），默认 3 */
   tolerance = 3
 ): Promise<TextLine[]> {
   const content = await page.getTextContent()
+  const viewport = page.getViewport({ scale: 1 })
   // pdfjs-dist v4 的 TextItem 未从主入口单独导出，这里手工定义最小结构并做类型断言
   interface MinimalTextItem {
     str: string
@@ -57,17 +59,31 @@ export async function extractPageLines(
   )
   const rows: Array<{ y: number; entries: Array<{ x: number; width: number; str: string }> }> = []
   for (const item of items) {
-    const x = item.transform[4]
-    const y = item.transform[5]
-    const width = typeof item.width === 'number' ? item.width : 0
-    let row = rows.find((r) => Math.abs(r.y - y) <= tolerance)
+    if (!item.str) continue
+    const t = item.transform
+    const x0 = t[4]
+    const y0 = t[5]
+    const rawW = typeof item.width === 'number' ? item.width : 0
+    const axisLen = Math.hypot(t[0] || 0, t[1] || 0)
+    const dirX = axisLen > 0 ? t[0] / axisLen : 1
+    const dirY = axisLen > 0 ? t[1] / axisLen : 0
+    const x1 = x0 + dirX * rawW
+    const y1 = y0 + dirY * rawW
+
+    const [vx0, vy0] = viewport.convertToViewportPoint(x0, y0)
+    const [vx1] = viewport.convertToViewportPoint(x1, y1)
+    const vx = Math.min(vx0, vx1)
+    const vw = Math.abs(vx1 - vx0)
+
+    let row = rows.find((r) => Math.abs(r.y - vy0) <= tolerance)
     if (!row) {
-      row = { y, entries: [] }
+      row = { y: vy0, entries: [] }
       rows.push(row)
     }
-    row.entries.push({ x, width, str: item.str })
+    row.entries.push({ x: vx, width: vw, str: item.str })
   }
-  rows.sort((a, b) => b.y - a.y)
+  // 视口 Y 轴向下：升序即从上到下
+  rows.sort((a, b) => a.y - b.y)
   return rows.map((row) => {
     row.entries.sort((a, b) => a.x - b.x)
     let text = ''
@@ -88,7 +104,7 @@ export async function extractPageLines(
 
 /**
  * 在整个文档里按关键字规则搜索命中位置。
- * 对每条规则独立收集命中，再按 matchMode（all/first/last）筛选。
+ * 对每条规则独立收集命中（支持同行多次命中与正则真实命中长度），再按 matchMode（all/first/last）筛选。
  */
 export async function searchKeywordAnchors(
   doc: pdfjsLib.PDFDocumentProxy,
@@ -104,26 +120,27 @@ export async function searchKeywordAnchors(
     const viewport = page.getViewport({ scale: 1 })
     for (const rule of rules) {
       for (const line of lines) {
-        const matchIndex = findMatchIndex(line.text, rule.keyword, rule.isRegex)
-        if (matchIndex < 0) continue
-        const matchCenterChar = matchIndex + rule.keyword.length / 2
-        const seg =
-          line.segments.find((s) => matchCenterChar >= s.start && matchCenterChar <= s.end) ||
-          line.segments[0]
-        const segX = seg
-          ? seg.x +
-            (seg.end > seg.start
-              ? ((matchCenterChar - seg.start) / (seg.end - seg.start)) * seg.width
-              : 0)
-          : viewport.width * 0.5
-        const [vx, vy] = viewport.convertToViewportPoint(segX, line.y)
-        collected.get(rule.id)!.push({
-          pageIndex: i,
-          keyword: rule.keyword,
-          ruleId: rule.id,
-          relativeY: viewport.height > 0 ? Math.max(0, Math.min(1, vy / viewport.height)) : 0,
-          relativeX: viewport.width > 0 ? Math.max(0, Math.min(1, vx / viewport.width)) : 0.5,
-        })
+        const matches = findAllMatches(line.text, rule.keyword, rule.isRegex)
+        for (const m of matches) {
+          const matchCenterChar = m.index + m.length / 2
+          const seg =
+            line.segments.find((s) => matchCenterChar >= s.start && matchCenterChar <= s.end) ||
+            line.segments[0]
+          const vx = seg
+            ? seg.x +
+              (seg.end > seg.start
+                ? ((matchCenterChar - seg.start) / (seg.end - seg.start)) * seg.width
+                : 0)
+            : viewport.width * 0.5
+          const vy = line.y
+          collected.get(rule.id)!.push({
+            pageIndex: i,
+            keyword: rule.keyword,
+            ruleId: rule.id,
+            relativeY: viewport.height > 0 ? Math.max(0, Math.min(1, vy / viewport.height)) : 0,
+            relativeX: viewport.width > 0 ? Math.max(0, Math.min(1, vx / viewport.width)) : 0.5,
+          })
+        }
       }
     }
     onProgress?.(i + 1, doc.numPages)
@@ -137,19 +154,35 @@ export async function searchKeywordAnchors(
   return result.sort((a, b) => a.pageIndex - b.pageIndex)
 }
 
-/** 返回关键字在行内的起始位置，未命中返回 -1 */
-function findMatchIndex(text: string, keyword: string, isRegex?: boolean): number {
-  if (!keyword) return -1
+/** 返回关键字在行内的全部命中位置与真实命中长度（防零宽正则死循环） */
+function findAllMatches(
+  text: string,
+  keyword: string,
+  isRegex?: boolean
+): Array<{ index: number; length: number }> {
+  if (!keyword) return []
+  const matches: Array<{ index: number; length: number }> = []
   if (isRegex) {
     try {
-      const m = new RegExp(keyword).exec(text)
-      return m ? m.index : -1
+      const re = new RegExp(keyword, 'g')
+      let m: RegExpExecArray | null
+      while ((m = re.exec(text)) !== null) {
+        matches.push({ index: m.index, length: m[0].length })
+        if (m[0].length === 0) re.lastIndex++
+      }
     } catch {
-      // 非法正则视为不命中
-      return -1
+      return []
     }
+    return matches
   }
-  return text.indexOf(keyword)
+  let pos = 0
+  while (pos <= text.length) {
+    const idx = text.indexOf(keyword, pos)
+    if (idx < 0) break
+    matches.push({ index: idx, length: keyword.length })
+    pos = idx + Math.max(1, keyword.length)
+  }
+  return matches
 }
 
 /** 按匹配策略筛选命中：first 取首个、last 取最后、all 全取 */

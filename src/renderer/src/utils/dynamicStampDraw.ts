@@ -53,29 +53,46 @@ export function drawStampTextToPng(
   options: { borderStyle?: DynamicBorderStyle; color: string; fontSize: number }
 ): RenderedStampImage {
   const { borderStyle = 'none', color, fontSize } = options
+  const scale = 2
   const canvas = document.createElement('canvas')
-  const padX = fontSize * 0.6
-  const padY = fontSize * 0.5
 
   const measureCtx = document.createElement('canvas').getContext('2d')!
   measureCtx.font = `600 ${fontSize}px ${STAMP_FONT}`
   const textW = Math.ceil(measureCtx.measureText(text || ' ').width)
 
-  const w = Math.max(1, Math.ceil(textW + padX * 2))
-  const h = Math.max(1, Math.ceil(fontSize + padY * 2))
-  canvas.width = w
-  canvas.height = h
+  // 椭圆边框按外接椭圆比例留足边距，防止四角裁切长日期文本
+  const padX = borderStyle === 'oval' ? Math.max(fontSize * 0.9, textW * 0.24) : fontSize * 0.6
+  const padY = borderStyle === 'oval' ? fontSize * 0.75 : fontSize * 0.5
+
+  const logicalW = Math.max(1, Math.ceil(textW + padX * 2))
+  const logicalH = Math.max(1, Math.ceil(fontSize + padY * 2))
+  canvas.width = logicalW * scale
+  canvas.height = logicalH * scale
   const ctx = canvas.getContext('2d')!
+  ctx.scale(scale, scale)
 
   if (borderStyle === 'rect') {
     ctx.strokeStyle = color
     ctx.lineWidth = Math.max(2, fontSize * 0.06)
-    ctx.strokeRect(ctx.lineWidth, ctx.lineWidth, w - ctx.lineWidth * 2, h - ctx.lineWidth * 2)
+    ctx.strokeRect(
+      ctx.lineWidth,
+      ctx.lineWidth,
+      logicalW - ctx.lineWidth * 2,
+      logicalH - ctx.lineWidth * 2
+    )
   } else if (borderStyle === 'oval') {
     ctx.strokeStyle = color
     ctx.lineWidth = Math.max(2, fontSize * 0.06)
     ctx.beginPath()
-    ctx.ellipse(w / 2, h / 2, w / 2 - ctx.lineWidth, h / 2 - ctx.lineWidth, 0, 0, Math.PI * 2)
+    ctx.ellipse(
+      logicalW / 2,
+      logicalH / 2,
+      logicalW / 2 - ctx.lineWidth,
+      logicalH / 2 - ctx.lineWidth,
+      0,
+      0,
+      Math.PI * 2
+    )
     ctx.stroke()
   }
 
@@ -83,10 +100,10 @@ export function drawStampTextToPng(
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
   ctx.fillStyle = color
-  ctx.fillText(text, w / 2, h / 2)
+  ctx.fillText(text, logicalW / 2, logicalH / 2)
 
   const dataUrl = canvas.toDataURL('image/png')
-  return { base64: dataUrl.slice(dataUrl.indexOf(',') + 1), width: w, height: h, text }
+  return { base64: dataUrl.slice(dataUrl.indexOf(',') + 1), width: canvas.width, height: canvas.height, text }
 }
 
 /**
@@ -310,7 +327,7 @@ export function dynamicStampName(spec: DynamicStampSpec, date: Date = new Date()
     return `动态日期章_${formatDynamicDate(spec.format, d)}`
   }
   if (spec.kind === 'serial') {
-    return `编号章_${spec.prefix || ''}${formatSerialText(spec, 0, date)}`
+    return `编号章_${formatSerialText(spec, 0, date)}`
   }
   if (spec.kind === 'text') {
     const firstLine = (spec.text || '文字批注').split(/\r?\n/)[0].slice(0, 12)

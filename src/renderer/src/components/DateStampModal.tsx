@@ -152,8 +152,8 @@ export function DateStampModal({
   }, [tab, dateStr, dateFormat, useCurrentDate, spec, qrTemplate, pdfFile])
 
   const qrDensity = useMemo(
-    () => (tab === 'qr' ? checkQrContentDensity(previewText) : null),
-    [tab, previewText]
+    () => (tab === 'qr' ? checkQrContentDensity(previewText, qrEcLevel) : null),
+    [tab, previewText, qrEcLevel]
   )
 
   const nextPreviewText = useMemo(() => {
@@ -496,13 +496,15 @@ export function DateStampModal({
           </button>
           <button
             onClick={handleSaveToLibrary}
-            className="px-3 py-1.5 text-sm border rounded hover:bg-gray-50 dark:border-border dark:hover:bg-secondary"
+            disabled={!result}
+            className="px-3 py-1.5 text-sm border rounded hover:bg-gray-50 dark:border-border dark:hover:bg-secondary disabled:opacity-40"
           >
             存入印章库
           </button>
           <button
             onClick={handlePlace}
-            className="px-3 py-1.5 text-sm bg-blue-500 text-white rounded hover:bg-blue-600"
+            disabled={!result}
+            className="px-3 py-1.5 text-sm bg-blue-500 text-white rounded hover:bg-blue-600 disabled:opacity-40"
           >
             放置到当前页
           </button>

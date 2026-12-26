@@ -29,6 +29,8 @@ let readyPromise: Promise<BrowserWindow> | null = null
 let idleTimer: NodeJS.Timeout | null = null
 let ipcBound = false
 let jobSeq = 0
+/** 串行任务队列，避免并发栅格化多个 PDF 触发 OOM 与超时 */
+let jobQueue: Promise<unknown> = Promise.resolve()
 
 interface PendingJob {
   resolve: (data: unknown) => void
@@ -74,6 +76,22 @@ async function ensureWorkerWindow(): Promise<BrowserWindow> {
   }
 
   readyPromise = new Promise<BrowserWindow>((resolve, reject) => {
+    let settled = false
+    const settleResolve = (w: BrowserWindow) => {
+      if (settled) return
+      settled = true
+      clearTimeout(readyTimeout)
+      ipcMain.removeListener('headless-worker:ready', onReady)
+      resolve(w)
+    }
+    const settleReject = (err: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(readyTimeout)
+      ipcMain.removeListener('headless-worker:ready', onReady)
+      reject(err)
+    }
+
     const win = new BrowserWindow({
       show: false,
       width: 800,
@@ -88,23 +106,32 @@ async function ensureWorkerWindow(): Promise<BrowserWindow> {
     workerWin = win
 
     const readyTimeout = setTimeout(() => {
-      reject(new Error('无头渲染器初始化超时'))
+      settleReject(new Error('无头渲染器初始化超时'))
       destroyHeadlessWorker()
     }, 15_000)
 
     const onReady = (event: Electron.IpcMainEvent) => {
       if (event.sender !== win.webContents) return
-      clearTimeout(readyTimeout)
-      ipcMain.removeListener('headless-worker:ready', onReady)
-      resolve(win)
+      settleResolve(win)
     }
     ipcMain.on('headless-worker:ready', onReady)
 
+    win.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
+      settleReject(new Error(`无头渲染器加载失败 (${errorCode}): ${errorDescription}`))
+      destroyHeadlessWorker()
+    })
+
+    win.webContents.on('render-process-gone', (_event, details) => {
+      settleReject(new Error(`无头渲染器进程异常退出 (${details.reason})`))
+      destroyHeadlessWorker()
+    })
+
     win.on('closed', () => {
-      clearTimeout(readyTimeout)
-      ipcMain.removeListener('headless-worker:ready', onReady)
-      workerWin = null
-      readyPromise = null
+      settleReject(new Error('无头渲染器在就绪前已关闭'))
+      if (workerWin === win) {
+        workerWin = null
+        readyPromise = null
+      }
       for (const [id, p] of pending.entries()) {
         clearTimeout(p.timer)
         p.reject(new Error('无头渲染器已关闭'))
@@ -123,8 +150,11 @@ async function ensureWorkerWindow(): Promise<BrowserWindow> {
   return readyPromise
 }
 
-async function runJob<T>(payload: Record<string, unknown>): Promise<T> {
+async function runJobDirect<T>(payload: Record<string, unknown>): Promise<T> {
   const win = await ensureWorkerWindow()
+  if (win.isDestroyed() || win.webContents.isDestroyed()) {
+    throw new Error('无头渲染器窗口已销毁')
+  }
   const id = `job_${++jobSeq}_${Date.now()}`
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -138,8 +168,21 @@ async function runJob<T>(payload: Record<string, unknown>): Promise<T> {
       reject,
       timer,
     })
-    win.webContents.send('headless-worker:job', { ...payload, id })
+    try {
+      win.webContents.send('headless-worker:job', { ...payload, id })
+    } catch (err) {
+      clearTimeout(timer)
+      pending.delete(id)
+      reject(err instanceof Error ? err : new Error(String(err)))
+      scheduleIdleDestroy()
+    }
   })
+}
+
+function runJob<T>(payload: Record<string, unknown>): Promise<T> {
+  const next = jobQueue.catch(() => {}).then(() => runJobDirect<T>(payload))
+  jobQueue = next
+  return next
 }
 
 /** 无头重绘动态章（日期/编号/文字/二维码） */

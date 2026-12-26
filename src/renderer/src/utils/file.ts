@@ -89,7 +89,7 @@ export function detectImageMimeType(base64: string): string {
   const header = base64.slice(0, 16)
   if (header.startsWith('iVBORw0KGgo')) return 'image/png'
   if (header.startsWith('/9j/') || header.startsWith('/9k=')) return 'image/jpeg'
-  if (header.startsWith('Qk0')) return 'image/bmp'
+  if (/^Qk[0-3]/.test(header)) return 'image/bmp'
   if (header.startsWith('UklGR')) return 'image/webp'
   if (header.startsWith('R0lGOD')) return 'image/gif'
   return 'image/png'
@@ -100,4 +100,38 @@ export function detectImageMimeType(base64: string): string {
  */
 export function toImageDataUrl(base64: string, mimeType?: string): string {
   return `data:${mimeType || detectImageMimeType(base64)};base64,${base64}`
+}
+
+/**
+ * 将非 PNG/JPEG 格式图片（WebP / BMP / GIF）在渲染进程通过 Canvas 转为 PNG Base64，
+ * 避免 Electron 主进程 nativeImage 不支持这些格式导致导出失败。
+ */
+export async function ensurePdfCompatibleImage(
+  base64: string,
+  mimeType?: string
+): Promise<{ base64: string; mimeType: string; width: number; height: number }> {
+  const detected = mimeType || detectImageMimeType(base64)
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image()
+    el.onload = () => resolve(el)
+    el.onerror = () => reject(new Error('图片解码失败'))
+    el.src = toImageDataUrl(base64, detected)
+  })
+  const width = img.naturalWidth || img.width || 200
+  const height = img.naturalHeight || img.height || 200
+  if (detected === 'image/png' || detected === 'image/jpeg') {
+    return { base64, mimeType: detected, width, height }
+  }
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')!
+  ctx.drawImage(img, 0, 0, width, height)
+  const dataUrl = canvas.toDataURL('image/png')
+  return {
+    base64: dataUrl.slice(dataUrl.indexOf(',') + 1),
+    mimeType: 'image/png',
+    width,
+    height,
+  }
 }

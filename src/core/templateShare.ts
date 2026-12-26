@@ -17,6 +17,8 @@ export interface SharedStampStub {
   defaultHeight: number
   category?: string
   defaultWidthMm?: number
+  /** 动态章元数据（日期/编号/文字批注/二维码，不含公章原图或 PIN） */
+  dynamicSpec?: unknown
   /** 完整模式下携带 base64；脱敏模式下为空 */
   imageBase64?: string
 }
@@ -56,6 +58,7 @@ export function buildSharedTemplatePackage(
     defaultHeight: number
     category?: string
     defaultWidthMm?: number
+    dynamicSpec?: unknown
   }>,
   options: { includeStamps: boolean; now?: number }
 ): SharedTemplatePackage {
@@ -75,6 +78,7 @@ export function buildSharedTemplatePackage(
       defaultHeight: s.defaultHeight,
       category: s.category,
       defaultWidthMm: s.defaultWidthMm,
+      ...(s.dynamicSpec !== undefined ? { dynamicSpec: s.dynamicSpec } : {}),
       // 严禁把 pinHash/pinSalt 导出到共享模板；脱敏模式不带 imageBase64
       ...(options.includeStamps ? { imageBase64: s.imageBase64 } : {}),
     }))
@@ -108,13 +112,56 @@ export function parseSharedTemplatePackage(
     if (obj.format !== TEMPLATE_SHARE_FORMAT) {
       return { ok: false, error: `Unsupported template format: ${String(obj.format)}` }
     }
-    if (!obj.template || typeof obj.template.name !== 'string' || !Array.isArray(obj.template.stamps)) {
+    if (
+      typeof obj.version !== 'number' ||
+      !Number.isInteger(obj.version) ||
+      obj.version < 1 ||
+      obj.version > TEMPLATE_SHARE_VERSION
+    ) {
+      return { ok: false, error: `Unsupported template version: ${String(obj.version)}` }
+    }
+    if (
+      !obj.template ||
+      typeof obj.template !== 'object' ||
+      typeof obj.template.id !== 'string' ||
+      !obj.template.id.trim() ||
+      typeof obj.template.name !== 'string' ||
+      !Array.isArray(obj.template.stamps)
+    ) {
       return { ok: false, error: 'Missing required template fields' }
     }
     if (!Array.isArray(obj.stamps)) {
       return { ok: false, error: 'Missing stamps metadata array' }
     }
-    return { ok: true, data: obj as SharedTemplatePackage }
+    const sanitizedStamps: SharedStampStub[] = []
+    for (const item of obj.stamps) {
+      if (!item || typeof item !== 'object') {
+        return { ok: false, error: 'Invalid stamp entry in template package' }
+      }
+      const raw = item as unknown as Record<string, unknown>
+      if (typeof raw.id !== 'string' || !raw.id.trim() || typeof raw.name !== 'string') {
+        return { ok: false, error: 'Stamp entry missing id or name' }
+      }
+      // 显式白名单拷贝，剥离外部文件中可能夹带的 pinHash / pinSalt 等敏感字段
+      sanitizedStamps.push({
+        id: raw.id,
+        name: raw.name,
+        mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : undefined,
+        defaultWidth: Number.isFinite(raw.defaultWidth) ? Number(raw.defaultWidth) : 200,
+        defaultHeight: Number.isFinite(raw.defaultHeight) ? Number(raw.defaultHeight) : 200,
+        category: typeof raw.category === 'string' ? raw.category : undefined,
+        defaultWidthMm: Number.isFinite(raw.defaultWidthMm) ? Number(raw.defaultWidthMm) : undefined,
+        ...(raw.dynamicSpec !== undefined ? { dynamicSpec: raw.dynamicSpec } : {}),
+        ...(typeof raw.imageBase64 === 'string' ? { imageBase64: raw.imageBase64 } : {}),
+      })
+    }
+    return {
+      ok: true,
+      data: {
+        ...(obj as SharedTemplatePackage),
+        stamps: sanitizedStamps,
+      },
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'JSON parse failed' }
   }

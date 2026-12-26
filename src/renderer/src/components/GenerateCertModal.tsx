@@ -2,7 +2,7 @@
  * 【FEAT-31】内置自签名 P12 证书生成器弹窗
  * 复用 node-forge 纯 JS 生成标准 X.509 v3 + PKCS#12 证书，保存后自动回填证书路径。
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { KeyRound, Loader2, X, ShieldAlert } from 'lucide-react'
 import { toast } from './Toast'
 
@@ -19,6 +19,18 @@ export function GenerateCertModal({ onClose, onGenerated }: GenerateCertModalPro
   const [password, setPassword] = useState('')
   const [confirmPwd, setConfirmPwd] = useState('')
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const safeClose = () => {
+    if (!busy) onClose()
+  }
 
   const handleGenerate = async () => {
     if (!commonName.trim()) {
@@ -46,18 +58,20 @@ export function GenerateCertModal({ onClose, onGenerated }: GenerateCertModalPro
       })
       if (savedPath) {
         toast.success(`自签名 P12 证书已保存：${savedPath.split(/[/\\]/).pop()}`)
-        onGenerated(savedPath, password)
-        onClose()
+        if (mountedRef.current) {
+          onGenerated(savedPath, password)
+          onClose()
+        }
       }
     } catch (err) {
       toast.error('生成证书失败：' + (err instanceof Error ? err.message : '未知错误'))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50" onClick={onClose}>
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50" onClick={safeClose}>
       <div
         className="bg-white dark:bg-card dark:text-foreground rounded-xl shadow-2xl w-[460px] max-w-[95vw] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
@@ -66,7 +80,11 @@ export function GenerateCertModal({ onClose, onGenerated }: GenerateCertModalPro
           <span className="font-medium text-sm flex items-center gap-1.5">
             <KeyRound size={15} className="text-emerald-600" /> 生成自签名 P12 证书
           </span>
-          <button onClick={onClose} className="p-1 text-gray-500 hover:text-gray-800">
+          <button
+            onClick={safeClose}
+            disabled={busy}
+            className="p-1 text-gray-500 hover:text-gray-800 disabled:opacity-40"
+          >
             <X size={18} />
           </button>
         </div>

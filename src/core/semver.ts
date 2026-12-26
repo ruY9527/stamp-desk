@@ -12,7 +12,7 @@ export interface ParsedSemver {
 
 export function parseSemver(version: string): ParsedSemver | null {
   const cleaned = String(version || '').trim().replace(/^v/i, '')
-  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/)
+  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/)
   if (!m) return null
   return {
     major: Number(m[1]),
@@ -20,6 +20,32 @@ export function parseSemver(version: string): ParsedSemver | null {
     patch: Number(m[3]),
     prerelease: m[4] || '',
   }
+}
+
+/** 按 SemVer 2.0.0 规则逐段比较 prerelease 标识符 */
+function comparePrerelease(a: string, b: string): -1 | 0 | 1 {
+  const aParts = a.split('.')
+  const bParts = b.split('.')
+  const len = Math.max(aParts.length, bParts.length)
+  for (let i = 0; i < len; i++) {
+    const ai = aParts[i]
+    const bi = bParts[i]
+    if (ai === undefined) return -1
+    if (bi === undefined) return 1
+    if (ai === bi) continue
+    const aNum = /^\d+$/.test(ai)
+    const bNum = /^\d+$/.test(bi)
+    if (aNum && bNum) {
+      const diff = Number(ai) - Number(bi)
+      if (diff !== 0) return diff > 0 ? 1 : -1
+      continue
+    }
+    // SemVer 2.0.0: 数字标识符优先级低于非数字标识符
+    if (aNum && !bNum) return -1
+    if (!aNum && bNum) return 1
+    return ai > bi ? 1 : -1
+  }
+  return 0
 }
 
 /**
@@ -36,7 +62,7 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
   // 正式版 > 预发布版
   if (!pa.prerelease && pb.prerelease) return 1
   if (pa.prerelease && !pb.prerelease) return -1
-  return pa.prerelease > pb.prerelease ? 1 : -1
+  return comparePrerelease(pa.prerelease, pb.prerelease)
 }
 
 /** 判断远程版本是否比当前版本更新 */

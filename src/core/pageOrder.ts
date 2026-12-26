@@ -88,7 +88,7 @@ export function applyPageOps(pageCount: number, ops: PdfPageOp[] = []): number[]
           const i = Math.round(idx)
           if (i < 0 || i >= order.length || seen.has(i)) continue
           seen.add(i)
-          next.push(i)
+          next.push(order[i])
         }
         // 未出现在新页序中的页视为被删除
         if (next.length > 0) order = next
@@ -147,28 +147,38 @@ export function remapStampsAfterPageOps<T extends RemappableStamp>(
     const list = pageStamps[oldIndex]
     if (!Array.isArray(list) || list.length === 0) continue
 
-    // exact 规则以规则页码为准（页面被删后印章无从落地）
-    const sample = list[0] as T
-    const ruleIndex =
-      sample.pageRule && sample.pageRule.type === 'exact' && typeof sample.pageRule.pageIndex === 'number'
-        ? sample.pageRule.pageIndex
-        : oldIndex
-    const newIndex = indexMap.get(ruleIndex)
-    if (newIndex === undefined) continue
-
-    const migrated = list.map((stamp) => {
-      const pageRule =
-        stamp.pageRule && stamp.pageRule.type === 'exact'
-          ? { ...stamp.pageRule, pageIndex: newIndex }
-          : stamp.pageRule
-      return {
-        ...stamp,
-        position: { ...stamp.position, pageIndex: newIndex },
-        ...(pageRule ? { pageRule } : {}),
+    for (const stamp of list) {
+      const rule = stamp.pageRule
+      if (rule && rule.type === 'exact' && typeof rule.pageIndex === 'number') {
+        const newIndex = indexMap.get(rule.pageIndex)
+        if (newIndex === undefined) continue
+        const migrated: T = {
+          ...stamp,
+          position: { ...stamp.position, pageIndex: newIndex },
+          pageRule: { ...rule, pageIndex: newIndex },
+        }
+        result[newIndex] = [...(result[newIndex] || []), migrated]
+      } else if (rule) {
+        // 非 exact 全局规则（all/last/odd/even/range）：优先随锚点页迁移，锚点页被删时回退挂到第 0 页保留规则
+        const mapped = indexMap.get(oldIndex)
+        const targetIndex = mapped !== undefined ? mapped : order.length > 0 ? 0 : undefined
+        if (targetIndex === undefined) continue
+        const migrated: T = {
+          ...stamp,
+          position: { ...stamp.position, pageIndex: targetIndex },
+          pageRule: { ...rule },
+        }
+        result[targetIndex] = [...(result[targetIndex] || []), migrated]
+      } else {
+        const newIndex = indexMap.get(oldIndex)
+        if (newIndex === undefined) continue
+        const migrated: T = {
+          ...stamp,
+          position: { ...stamp.position, pageIndex: newIndex },
+        }
+        result[newIndex] = [...(result[newIndex] || []), migrated]
       }
-    })
-
-    result[newIndex] = [...(result[newIndex] || []), ...migrated]
+    }
   }
 
   return result

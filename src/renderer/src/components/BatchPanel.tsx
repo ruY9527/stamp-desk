@@ -5,6 +5,7 @@
  */
 
 import { useState, useEffect, useRef } from 'react'
+import * as pdfjsLib from 'pdfjs-dist'
 import {
   FolderOpen,
   Play,
@@ -29,6 +30,9 @@ import { useStampStore } from '../stores/useStampStore'
 import { buildStampedFilePath, generateId } from '../utils/file'
 import { renderWatermarkTile } from '../utils/watermarkDraw'
 import { rasterizePdfPages } from '../utils/pdfRasterize'
+import { searchKeywordAnchors } from '../utils/pdfTextSearch'
+import { renderDynamicStamp, resolveStampImage } from '../utils/dynamicStampDraw'
+import { mmSizeToNormalized } from '../../../core/pdfMath'
 import { buildBatchReportCsv } from '../../../core/batchOutput'
 import type { BatchReportRow } from '../../../core/batchOutput'
 import { matchTemplateByFileName } from '../../../core/batchRouter'
@@ -38,6 +42,7 @@ import { confirmDialog } from './ConfirmDialog'
 import { BatchPreviewModal } from './BatchPreviewModal'
 import { nextSerialStartNumber } from '../../../core/dynamicStamp'
 import { findLockedStampIds, collectTemplateStampIds } from '../../../core/pinGuard'
+import { useI18n } from '../hooks/useI18n'
 import { resolveStampsForExport, resolveTemplateForExport } from './Toolbar'
 import type {
   BatchTask,
@@ -64,6 +69,7 @@ export function BatchPanel() {
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const templates = useStampStore((s) => s.templates)
   const defaultTemplateId = useStampStore((s) => s.defaultTemplateId)
+  const { t } = useI18n()
 
   const [expanded, setExpanded] = useState(false)
   const [processing, setProcessing] = useState(false)
@@ -101,8 +107,17 @@ export function BatchPanel() {
   const [openAtLogin, setOpenAtLogin] = useState(false)
   /** 【FEAT-28】批量文件名路由规则 + 抽样可视化预检 */
   const [routingRules, setRoutingRules] = useState<BatchRoutingRule[]>([])
+  const routingSaveTimerRef = useRef<number | null>(null)
   const [showRouting, setShowRouting] = useState(false)
   const [previewTask, setPreviewTask] = useState<{ task: BatchTask; indexOffset: number } | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (routingSaveTimerRef.current !== null) {
+        window.clearTimeout(routingSaveTimerRef.current)
+      }
+    }
+  }, [])
 
   // 监听批量处理进度
   useEffect(() => {
@@ -165,9 +180,21 @@ export function BatchPanel() {
     toast.success(matchedCount > 0 ? `已按路由规则自动匹配 ${matchedCount} 份文档` : '没有命中任何路由规则')
   }
 
-  const handleSaveRoutingRules = async (next: BatchRoutingRule[]) => {
-    setRoutingRules(next)
-    await window.electronAPI.saveRoutingRules(next)
+  const handleSaveRoutingRules = (next: BatchRoutingRule[], immediate = false) => {
+    const normalized = next.map((r, i) => ({ ...r, priority: i + 1 }))
+    setRoutingRules(normalized)
+    if (routingSaveTimerRef.current !== null) {
+      window.clearTimeout(routingSaveTimerRef.current)
+      routingSaveTimerRef.current = null
+    }
+    if (immediate) {
+      void window.electronAPI.saveRoutingRules(normalized)
+      return
+    }
+    routingSaveTimerRef.current = window.setTimeout(() => {
+      routingSaveTimerRef.current = null
+      void window.electronAPI.saveRoutingRules(normalized)
+    }, 300)
   }
 
   /** 获取应该自动关联的模板ID */
@@ -284,16 +311,16 @@ export function BatchPanel() {
     }
   }
 
-  /** 【FEAT-09】失败任务重试：把 failed 重置为 pending */
+  /** 【FEAT-09】失败与已取消任务重试：把 failed / cancelled 重置为 pending */
   const handleRetryFailed = () => {
     let count = 0
     for (const task of batchTasks) {
-      if (task.status === 'failed') {
+      if (task.status === 'failed' || task.status === 'cancelled') {
         updateBatchTask(task.id, { status: 'pending', progress: 0, error: undefined })
         count++
       }
     }
-    if (count > 0) toast.success(`已重置 ${count} 个失败任务，可重新处理`)
+    if (count > 0) toast.success(`已重置 ${count} 个未完成任务，可重新处理`)
   }
 
   /** 【FEAT-09】导出批量报告 CSV（UTF-8 BOM） */
@@ -347,21 +374,23 @@ export function BatchPanel() {
     setDraft({ ...rule })
   }
 
-  /** 【FEAT-22】保存规则（目录冲突 / 必填由主进程统一校验） */
+  /** 【FEAT-22】保存规则（输出目录留空时默认与监控目录相同；目录冲突由主进程统一校验） */
   const handleSaveRule = async () => {
     if (!draft) return
-    if (!draft.watchDir || !draft.outputDir) {
-      toast.warning('请先选择监控目录和输出目录')
+    if (!draft.watchDir) {
+      toast.warning('请先选择监控目录')
       return
     }
     if (!draft.templateId) {
       toast.warning('请先创建并关联一个模板，用于自动盖章')
       return
     }
+    const resolvedOutputDir = draft.outputDir?.trim() || draft.watchDir
     setWatchBusy(true)
     try {
       const list = await window.electronAPI.saveWatchRule({
         ...draft,
+        outputDir: resolvedOutputDir,
         name: draft.name.trim() || `${draft.watchDir.split(/[\\/]/).filter(Boolean).pop() || '热文件夹'} 自动盖章`,
       })
       setRules(list)
@@ -402,6 +431,10 @@ export function BatchPanel() {
     if (!ok) return
     const list = await window.electronAPI.deleteWatchRule(rule.id)
     setRules(list)
+    if (editingRuleId === rule.id) {
+      setDraft(null)
+      setEditingRuleId(null)
+    }
     void refreshRules()
     toast.info('规则已删除')
   }
@@ -458,19 +491,21 @@ export function BatchPanel() {
     crossPageStamps?: CrossPageStampInput[]
     watermark?: WatermarkConfig
     outputPath: string
-    /** 【FEAT-23】台账：使用的印章名（去重） */
+    /** 【FEAT-23】台账：使用的印章名（去重，含普通章/骑缝章/关键字章） */
     stampNames: string[]
+    /** 本任务实际使用的印章配置 ID（用于精准推进编号章起始序号） */
+    usedStampIds: string[]
     /** 【FEAT-23】台账：关联模板名 */
     templateName?: string
   }
 
   /**
    * 【FEAT-23】批量完成后写入签章台账（单文件 / 扁平化两条流水线共用）。
-   * SHA-256 由主进程在写入时按源文件计算。
+   * SHA-256 由主进程在写入时按源文件计算；watermarked 按单条任务独立记录。
    */
   const appendBatchAudit = async (
     tasks: TaskWithStamps[],
-    extra: { flattened: boolean; signed: boolean; watermarked: boolean }
+    extra: { flattened: boolean; signed: boolean }
   ): Promise<void> => {
     const state = useStampStore.getState()
     for (const item of tasks) {
@@ -487,7 +522,7 @@ export function BatchPanel() {
         templateName: item.templateName,
         flattened: extra.flattened,
         signed: extra.signed,
-        watermarked: extra.watermarked,
+        watermarked: !!item.watermark,
         status: task.status === 'completed' ? 'success' : 'failed',
         error: task.error,
       })
@@ -497,11 +532,11 @@ export function BatchPanel() {
   /**
    * 【FEAT-17】渲染进程主导的扁平化流水线：
    * stampPdf(字节) → rasterizePdfPages(dpi) → flattenPdf →（可选）signPdf → writeBatchOutput
-   * 逐任务串行/受限并发执行，支持中途取消与失败重试（失败保留在列表可再次开始）。
+   * 逐任务串行/受限并发执行，每步耗时操作后均检查取消标志，取消后绝不落盘。
    */
-  const runFlattenPipeline = async (tasks: TaskWithStamps[]): Promise<number> => {
+  const runFlattenPipeline = async (tasks: TaskWithStamps[]): Promise<Set<string>> => {
     const queue = [...tasks]
-    let successCount = 0
+    const succeededTaskIds = new Set<string>()
     let failedCount = 0
     let cancelledCount = 0
 
@@ -534,7 +569,17 @@ export function BatchPanel() {
 
           // 2) 渲染进程按 DPI 栅格化 → 主进程合成扁平化 PDF
           const pages = await rasterizePdfPages(bytes, flattenDpi)
+          if (cancelRef.current) {
+            cancelledCount++
+            updateBatchTask(task.taskId, { status: 'cancelled', progress: 0 })
+            continue
+          }
           bytes = await window.electronAPI.flattenPdf(pages, { dpi: flattenDpi })
+          if (cancelRef.current) {
+            cancelledCount++
+            updateBatchTask(task.taskId, { status: 'cancelled', progress: 0 })
+            continue
+          }
           updateBatchTask(task.taskId, { progress: 70 })
 
           // 3) 可选数字签名（仅证书已验证通过时）
@@ -544,6 +589,11 @@ export function BatchPanel() {
               certPath,
               password: certPassword,
             })
+            if (cancelRef.current) {
+              cancelledCount++
+              updateBatchTask(task.taskId, { status: 'cancelled', progress: 0 })
+              continue
+            }
           }
           updateBatchTask(task.taskId, { progress: 85 })
 
@@ -562,7 +612,7 @@ export function BatchPanel() {
             durationMs: Date.now() - startedAt,
             error: undefined,
           })
-          successCount++
+          succeededTaskIds.add(task.taskId)
         } catch (err) {
           failedCount++
           updateBatchTask(task.taskId, {
@@ -578,6 +628,7 @@ export function BatchPanel() {
     const workers = Math.max(1, Math.min(concurrency, tasks.length))
     await Promise.all(Array.from({ length: workers }, () => worker()))
 
+    const successCount = succeededTaskIds.size
     if (cancelledCount > 0) {
       toast.info(`批量处理已停止：完成 ${successCount} 个，已取消 ${cancelledCount} 个`)
     } else if (failedCount > 0) {
@@ -585,58 +636,96 @@ export function BatchPanel() {
     } else if (successCount > 0) {
       toast.success(`批量处理完成，成功 ${successCount} 个文件（扁平化 ${flattenDpi} DPI）`)
     }
-    return successCount
+    return succeededTaskIds
   }
 
   /**
-   * 【FEAT-18】批量成功后询问是否把编号章起始序号推进到下一可用值。
-   * 仅针对印章库中带 dynamicSpec.kind='serial' 的章，逐个确认。
+   * 【FEAT-18】批量成功后仅针对本次实际使用到的编号章，按各自成功次数询问推进起始序号，
+   * 推进后同步重绘缓存图，确保缩略图与热文件夹缓存一致。
    */
-  const maybeAdvanceSerialStart = async (successCount: number): Promise<void> => {
-    if (successCount <= 0) return
+  const maybeAdvanceSerialStart = async (
+    tasks: TaskWithStamps[],
+    succeededTaskIds: Set<string>
+  ): Promise<void> => {
+    if (succeededTaskIds.size === 0) return
+    const usageCount = new Map<string, number>()
+    for (const t of tasks) {
+      if (!succeededTaskIds.has(t.taskId)) continue
+      for (const id of new Set(t.usedStampIds)) {
+        usageCount.set(id, (usageCount.get(id) || 0) + 1)
+      }
+    }
     const state = useStampStore.getState()
-    const serialStamps = state.stampConfigs.filter((c) => c.dynamicSpec?.kind === 'serial')
+    const serialStamps = state.stampConfigs.filter(
+      (c) => c.dynamicSpec?.kind === 'serial' && (usageCount.get(c.id) || 0) > 0
+    )
     for (const stamp of serialStamps) {
       const spec = stamp.dynamicSpec
       if (!spec || spec.kind !== 'serial') continue
-      const next = nextSerialStartNumber(spec, successCount)
+      const usedTimes = usageCount.get(stamp.id) || 0
+      const next = nextSerialStartNumber(spec, usedTimes)
       const ok = await confirmDialog({
         title: '推进编号章起始序号',
-        message: `本次成功处理 ${successCount} 份，编号章「${stamp.name}」已用到 ${next - 1}。是否把起始序号推进为 ${next}，下次批量从该序号继续？`,
+        message: `本次有 ${usedTimes} 份成功文档使用了编号章「${stamp.name}」（已用到 ${next - 1}）。是否把起始序号推进为 ${next}，下次批量从该序号继续？`,
         confirmText: '推进',
       })
       if (ok) {
-        state.updateStampConfig(stamp.id, { dynamicSpec: { ...spec, startNumber: next } })
-        toast.success(`编号章起始序号已更新为 ${next}`)
+        const nextSpec = { ...spec, startNumber: next }
+        let imgPatch: Partial<import('@shared/index').StampConfig> = {}
+        try {
+          const rendered = renderDynamicStamp(nextSpec, 0, new Date())
+          if (rendered.base64) {
+            imgPatch = {
+              imageBase64: rendered.base64,
+              defaultWidth: rendered.width,
+              defaultHeight: rendered.height,
+              renderedAt: Date.now(),
+            }
+          }
+        } catch {
+          // 重绘失败时仅更新规格
+        }
+        state.updateStampConfig(stamp.id, { dynamicSpec: nextSpec, ...imgPatch })
+        toast.success(`编号章「${stamp.name}」起始序号已更新为 ${next}`)
       }
     }
   }
 
-  /** 开始批量处理：BUG-01 骑缝章随任务传递；FEAT-17 安全导出；FEAT-18 编号递增 */
+  /** 开始批量处理：BUG-01 骑缝章；FEAT-17 安全导出；FEAT-18/27/28 动态上下文与关键字定位 */
   const handleStartBatch = async () => {
     const pendingTasks = batchTasks.filter((t) => t.status === 'pending')
     if (pendingTasks.length === 0) return
 
-    // 【FEAT-43】PIN 锁守卫：若待用模板/当前布局引用了未解锁的受保护印章，阻止启动并提示
-    const { unlockedStampIds, pageStamps: curPageStamps, crossPageStamps: curCross } = useStampStore.getState()
+    // 【FEAT-43】PIN 锁守卫：同步考虑模板缺失/空模板回退到当前画布的场景，防止绕过
+    const {
+      unlockedStampIds,
+      pageStamps: curPageStamps,
+      crossPageStamps: curCross,
+    } = useStampStore.getState()
+    const addWorkspaceStamps = (target: Set<string>) => {
+      for (const list of Object.values(curPageStamps)) {
+        for (const s of list) target.add(s.stampConfigId)
+      }
+      for (const c of curCross) target.add(c.stampConfigId)
+    }
     const referencedIds = new Set<string>()
     for (const task of pendingTasks) {
-      if (task.templateId) {
-        const tpl = templates.find((t) => t.id === task.templateId)
+      const tpl = task.templateId ? templates.find((t) => t.id === task.templateId) : undefined
+      const tplHasContent =
+        !!tpl &&
+        (tpl.stamps.length > 0 ||
+          (tpl.crossPageStamps?.length || 0) > 0 ||
+          (tpl.keywordRules?.length || 0) > 0 ||
+          Boolean(tpl.watermark?.enabled && tpl.watermark.text.trim()))
+      if (tpl && tplHasContent) {
         for (const id of collectTemplateStampIds(tpl)) referencedIds.add(id)
       } else {
-        for (const list of Object.values(curPageStamps)) {
-          for (const s of list) referencedIds.add(s.stampConfigId)
-        }
-        for (const c of curCross) referencedIds.add(c.stampConfigId)
+        addWorkspaceStamps(referencedIds)
       }
     }
     const lockedIds = findLockedStampIds(referencedIds, stampConfigs, unlockedStampIds)
     if (lockedIds.length > 0) {
-      const names = lockedIds
-        .map((id) => stampConfigs.find((c) => c.id === id)?.name || id)
-        .join('、')
-      toast.warning(`以下受 PIN 保护的印章尚未解锁：${names}。请先在右侧印章库解锁后再执行批量处理。`)
+      toast.warning(t('batch.pinLockedWarning', { count: lockedIds.length }))
       return
     }
 
@@ -647,11 +736,44 @@ export function BatchPanel() {
     }
 
     const tasksWithStamps: TaskWithStamps[] = []
+    const runDate = new Date()
     let pendingIndex = 0
 
     for (const task of pendingTasks) {
       // 【FEAT-18】第 i 个任务（0 基）用于动态编号章递增
       const indexOffset = pendingIndex
+      const tpl = task.templateId ? templates.find((t) => t.id === task.templateId) : undefined
+      const tplHasContent =
+        !!tpl &&
+        (tpl.stamps.length > 0 ||
+          (tpl.crossPageStamps?.length || 0) > 0 ||
+          (tpl.keywordRules?.length || 0) > 0 ||
+          Boolean(tpl.watermark?.enabled && tpl.watermark.text.trim()))
+
+      // 检查该任务实际用到的印章是否含二维码章，按需计算源文件 SHA-256
+      const candidateIds = new Set<string>()
+      if (tpl && tplHasContent) {
+        for (const id of collectTemplateStampIds(tpl)) candidateIds.add(id)
+      } else {
+        addWorkspaceStamps(candidateIds)
+      }
+      let sha256: string | undefined
+      if (stampConfigs.some((c) => candidateIds.has(c.id) && c.dynamicSpec?.kind === 'qr')) {
+        try {
+          sha256 = await window.electronAPI.hashPdfBytes({ filePath: task.pdfFile.filePath })
+        } catch {
+          sha256 = undefined
+        }
+      }
+
+      const ctxData = {
+        fileName: task.pdfFile.fileName,
+        pageCount: task.pdfFile.pageCount,
+        sha256,
+        indexOffset,
+        date: runDate,
+      }
+
       let stampSource: {
         stamps: StampItem[]
         crossPageStamps: CrossPageStampInput[]
@@ -660,18 +782,77 @@ export function BatchPanel() {
         stamps: [],
         crossPageStamps: [],
       }
-      let stampNames: string[] = []
+      const usedIdSet = new Set<string>()
+      const stampNameSet = new Set<string>()
       let templateName: string | undefined
 
-      if (task.templateId) {
-        // 从模板获取印章（含骑缝章、相对页码规则展开与水印）
-        const tpl = templates.find((t) => t.id === task.templateId)
-        if (tpl) {
-          stampSource = resolveTemplateForExport(tpl, task.pdfFile.pageCount, indexOffset)
-          templateName = tpl.name
-          stampNames = tpl.stamps
-            .map((s) => stampConfigs.find((c) => c.id === s.stampConfigId)?.name || '')
-            .filter(Boolean)
+      const recordStampId = (id: string) => {
+        usedIdSet.add(id)
+        const cfg = stampConfigs.find((c) => c.id === id)
+        if (cfg?.name) stampNameSet.add(cfg.name)
+      }
+
+      if (tpl && tplHasContent) {
+        // 从模板获取印章（含骑缝章、相对页码规则展开、动态上下文与水印）
+        const base = resolveTemplateForExport(tpl, task.pdfFile.pageCount, indexOffset, runDate, ctxData)
+        stampSource = {
+          stamps: [...base.stamps],
+          crossPageStamps: [...base.crossPageStamps],
+          watermark: base.watermark,
+        }
+        templateName = tpl.name
+        for (const s of tpl.stamps) recordStampId(s.stampConfigId)
+        for (const c of tpl.crossPageStamps || []) recordStampId(c.stampConfigId)
+
+        // 【FEAT-03/28】展开模板中的关键字定位规则（与 BatchPreviewModal 预检保持完全一致）
+        const kwRules = tpl.keywordRules || []
+        if (kwRules.length > 0) {
+          try {
+            const { buffer } = await window.electronAPI.readPdf(task.pdfFile.filePath)
+            const loadingTask = pdfjsLib.getDocument({ data: buffer.slice(0) })
+            const doc = await loadingTask.promise
+            try {
+              const allHits = await searchKeywordAnchors(doc, kwRules)
+              for (const rule of kwRules) {
+                const cfg = stampConfigs.find((c) => c.id === rule.stampConfigId)
+                if (!cfg) continue
+                const hits = allHits.filter((h) => h.ruleId === rule.id)
+                if (hits.length === 0) continue
+                recordStampId(cfg.id)
+                const img = resolveStampImage(cfg, indexOffset, runDate, ctxData).imageBase64
+                for (const hit of hits) {
+                  const page = await doc.getPage(hit.pageIndex + 1)
+                  const vp = page.getViewport({ scale: 1 })
+                  const aspect = (cfg.defaultHeight || 1) / Math.max(1, cfg.defaultWidth || 1)
+                  const normSize = mmSizeToNormalized(rule.widthMm, rule.widthMm * aspect, vp.width, vp.height)
+                  const off = mmSizeToNormalized(
+                    Math.abs(rule.offsetXMm),
+                    Math.abs(rule.offsetYMm),
+                    vp.width,
+                    vp.height
+                  )
+                  const dx = (rule.offsetXMm < 0 ? -1 : 1) * off.width
+                  const dy = (rule.offsetYMm < 0 ? -1 : 1) * off.height
+                  stampSource.stamps.push({
+                    imageBase64: img,
+                    position: {
+                      x: Math.max(0, Math.min(1 - normSize.width, hit.relativeX - normSize.width / 2 + dx)),
+                      y: Math.max(0, Math.min(1 - normSize.height, hit.relativeY - normSize.height / 2 + dy)),
+                      width: normSize.width,
+                      height: normSize.height,
+                      rotation: rule.rotation || 0,
+                      pageIndex: hit.pageIndex,
+                      opacity: rule.opacity ?? 1,
+                    },
+                  })
+                }
+              }
+            } finally {
+              await doc.destroy()
+            }
+          } catch (err) {
+            console.error('批量关键字定位失败:', task.pdfFile.fileName, err)
+          }
         }
       }
 
@@ -681,16 +862,16 @@ export function BatchPanel() {
         stampSource.crossPageStamps.length === 0 &&
         !stampSource.watermark
       ) {
-        const fallback = resolveStampsForExport(indexOffset)
+        const fallback = resolveStampsForExport(indexOffset, runDate, ctxData)
         stampSource = {
           stamps: fallback.stamps,
           crossPageStamps: fallback.crossPageStamps,
           watermark: getCurrentStamps().watermark,
         }
-        stampNames = Object.values(pageStamps)
-          .flat()
-          .map((s) => stampConfigs.find((c) => c.id === s.stampConfigId)?.name || '')
-          .filter(Boolean)
+        usedIdSet.clear()
+        stampNameSet.clear()
+        for (const s of Object.values(curPageStamps).flat()) recordStampId(s.stampConfigId)
+        for (const c of curCross) recordStampId(c.stampConfigId)
         templateName = undefined
       }
 
@@ -711,7 +892,8 @@ export function BatchPanel() {
         watermark: stampSource.watermark,
         // BUG-06：安全输出路径，避免大写 .PDF / 路径含 .pdf 时覆盖源文件
         outputPath: buildStampedFilePath(task.pdfFile.filePath),
-        stampNames: Array.from(new Set(stampNames)),
+        stampNames: Array.from(stampNameSet),
+        usedStampIds: Array.from(usedIdSet),
         templateName,
       })
       pendingIndex++
@@ -719,11 +901,11 @@ export function BatchPanel() {
 
     setProcessing(true)
     cancelRef.current = false
-    let totalSuccess = 0
+    let succeededTaskIds = new Set<string>()
     try {
       if (flatten) {
         // 【FEAT-17】扁平化需要渲染进程 Canvas，走渲染进程主导流水线
-        totalSuccess = await runFlattenPipeline(tasksWithStamps)
+        succeededTaskIds = await runFlattenPipeline(tasksWithStamps)
       } else {
         const security: BatchSecurityOptions | undefined =
           signEnabled && certInfo && certPath
@@ -746,6 +928,7 @@ export function BatchPanel() {
             })
             continue
           }
+          if (result.success) succeededTaskIds.add(result.taskId)
           updateBatchTask(result.taskId, {
             status: result.success ? 'completed' : 'failed',
             progress: result.success ? 100 : 0,
@@ -758,8 +941,7 @@ export function BatchPanel() {
             toast.error(`处理失败：${result.error}`)
           }
         }
-        const successCount = results.filter((r) => r.success).length
-        totalSuccess = successCount
+        const successCount = succeededTaskIds.size
         if (cancelledCount > 0) {
           toast.info(`批量处理已停止：完成 ${successCount} 个，已取消 ${cancelledCount} 个`)
         } else if (successCount > 0) {
@@ -767,14 +949,13 @@ export function BatchPanel() {
         }
       }
 
-      // 【FEAT-18】完成后按成功数量推进编号章起始序号（用户确认后写回印章库）
-      await maybeAdvanceSerialStart(totalSuccess)
+      // 【FEAT-18】完成后仅针对本次实际用到且成功的编号章按各自次数推进起始序号
+      await maybeAdvanceSerialStart(tasksWithStamps, succeededTaskIds)
 
-      // 【FEAT-23】写入签章台账（单文件/批量/热文件夹三链路留痕）
+      // 【FEAT-23】写入签章台账（单条任务独立记录 watermarked 与完整印章名）
       await appendBatchAudit(tasksWithStamps, {
         flattened: flatten,
         signed: signEnabled && !!certInfo,
-        watermarked: tasksWithStamps.some((t) => !!t.watermark),
       })
     } catch (err) {
       console.error('批量处理失败:', err)
@@ -852,7 +1033,8 @@ export function BatchPanel() {
                   e.stopPropagation()
                   clearBatchTasks()
                 }}
-                className="px-2 py-1 text-xs text-red-500 hover:underline flex items-center gap-1"
+                disabled={processing}
+                className="px-2 py-1 text-xs text-red-500 hover:underline disabled:opacity-40 flex items-center gap-1"
               >
                 <Trash2 size={12} /> 清空
               </button>
@@ -1045,7 +1227,7 @@ export function BatchPanel() {
                   disabled={processing}
                   className="text-xs text-blue-600 hover:underline disabled:opacity-50 flex items-center gap-1"
                 >
-                  <RotateCcw size={12} /> 重试失败任务
+                  <RotateCcw size={12} /> 重试失败/已取消
                 </button>
                 <button
                   onClick={() => void handleExportReport()}
@@ -1066,18 +1248,21 @@ export function BatchPanel() {
                 </span>
                 <button
                   onClick={() =>
-                    void handleSaveRoutingRules([
-                      ...routingRules,
-                      {
-                        id: generateId(),
-                        name: `规则 ${routingRules.length + 1}`,
-                        matchType: 'contains',
-                        pattern: '合同,协议',
-                        templateId: templates[0]?.id || '',
-                        priority: routingRules.length + 1,
-                        enabled: true,
-                      },
-                    ])
+                    handleSaveRoutingRules(
+                      [
+                        ...routingRules,
+                        {
+                          id: generateId(),
+                          name: `规则 ${routingRules.length + 1}`,
+                          matchType: 'contains',
+                          pattern: '合同,协议',
+                          templateId: templates[0]?.id || '',
+                          priority: routingRules.length + 1,
+                          enabled: true,
+                        },
+                      ],
+                      true
+                    )
                   }
                   className="px-2 py-0.5 rounded bg-purple-600 text-white hover:bg-purple-700"
                 >
@@ -1094,14 +1279,14 @@ export function BatchPanel() {
                       checked={r.enabled}
                       onChange={(e) => {
                         const next = routingRules.map((x) => (x.id === r.id ? { ...x, enabled: e.target.checked } : x))
-                        void handleSaveRoutingRules(next)
+                        handleSaveRoutingRules(next, true)
                       }}
                     />
                     <input
                       value={r.name}
                       onChange={(e) => {
                         const next = routingRules.map((x) => (x.id === r.id ? { ...x, name: e.target.value } : x))
-                        void handleSaveRoutingRules(next)
+                        handleSaveRoutingRules(next)
                       }}
                       placeholder="规则名"
                       className="border rounded px-1.5 py-0.5 w-24 dark:bg-secondary dark:border-border"
@@ -1112,7 +1297,7 @@ export function BatchPanel() {
                         const next = routingRules.map((x) =>
                           x.id === r.id ? { ...x, matchType: e.target.value as RoutingMatchType } : x
                         )
-                        void handleSaveRoutingRules(next)
+                        handleSaveRoutingRules(next, true)
                       }}
                       className="border rounded px-1 py-0.5 dark:bg-secondary dark:border-border"
                     >
@@ -1126,7 +1311,7 @@ export function BatchPanel() {
                         const next = routingRules.map((x) =>
                           x.id === r.id ? { ...x, pattern: e.target.value, priority: idx + 1 } : x
                         )
-                        void handleSaveRoutingRules(next)
+                        handleSaveRoutingRules(next)
                       }}
                       placeholder="合同,协议"
                       className="border rounded px-1.5 py-0.5 flex-1 min-w-[120px] dark:bg-secondary dark:border-border"
@@ -1136,7 +1321,7 @@ export function BatchPanel() {
                       value={r.templateId}
                       onChange={(e) => {
                         const next = routingRules.map((x) => (x.id === r.id ? { ...x, templateId: e.target.value } : x))
-                        void handleSaveRoutingRules(next)
+                        handleSaveRoutingRules(next, true)
                       }}
                       className="border rounded px-1 py-0.5 w-32 dark:bg-secondary dark:border-border"
                     >
@@ -1146,7 +1331,7 @@ export function BatchPanel() {
                       ))}
                     </select>
                     <button
-                      onClick={() => void handleSaveRoutingRules(routingRules.filter((x) => x.id !== r.id))}
+                      onClick={() => handleSaveRoutingRules(routingRules.filter((x) => x.id !== r.id), true)}
                       className="text-red-500 hover:text-red-700"
                       title="删除规则"
                     >

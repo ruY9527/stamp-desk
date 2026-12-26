@@ -50,7 +50,11 @@ export function validateSecurityPolicy(policy: PdfExportSecurityPolicy): {
   if ((policy.encryptOpen || policy.restrictPrint || policy.restrictCopy) && !cap.supportsPasswordEncryptExport) {
     warnings.push('当前零依赖 PDF 引擎暂不支持写出打开密码/权限加密，建议使用「扁平化 + P12 数字签名」。')
   }
-  if (policy.flatten && policy.flattenDpi && ![150, 200, 300].includes(policy.flattenDpi)) {
+  if (
+    policy.flatten &&
+    policy.flattenDpi !== undefined &&
+    ![150, 200, 300].includes(policy.flattenDpi)
+  ) {
     warnings.push(`不支持的扁平化 DPI：${policy.flattenDpi}（可选 150/200/300）。`)
   }
   return {

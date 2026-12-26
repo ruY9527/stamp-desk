@@ -12,6 +12,32 @@ import type { RecentFileItem, WorkspaceDraft, UpdateCheckResult } from '../../ty
 const MAX_RECENT = 10
 const GITHUB_RELEASES_API = 'https://api.github.com/repos/luohong/stamp-desk/releases/latest'
 
+let recentQueue: Promise<unknown> = Promise.resolve()
+let draftQueue: Promise<unknown> = Promise.resolve()
+
+function pathKey(p: string): string {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved
+}
+
+async function atomicWrite(filePath: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  try {
+    await fs.writeFile(tmpPath, content, 'utf-8')
+    await fs.rename(tmpPath, filePath)
+  } catch (err) {
+    try {
+      await fs.unlink(tmpPath)
+    } catch {
+      // ignore
+    }
+    throw err
+  }
+}
+
 function getRecentPath(): string {
   return path.join(app.getPath('userData'), 'recent-files.json')
 }
@@ -41,51 +67,91 @@ export async function listRecentFiles(): Promise<RecentFileItem[]> {
   }
 }
 
-/** 记录一个最近打开的 PDF 文件（按路径去重并置顶） */
+/** 记录一个最近打开的 PDF 文件（串行 + 原子写，按平台语义去重并置顶） */
 export async function addRecentFile(item: Omit<RecentFileItem, 'openedAt'>): Promise<RecentFileItem[]> {
   if (!item.filePath || item.filePath.startsWith('virtual:')) return listRecentFiles()
-  const existing = await listRecentFiles()
-  const norm = path.resolve(item.filePath).toLowerCase()
-  const filtered = existing.filter((x) => path.resolve(x.filePath).toLowerCase() !== norm)
-  const next: RecentFileItem[] = [
-    { ...item, openedAt: Date.now() },
-    ...filtered,
-  ].slice(0, MAX_RECENT)
-  try {
-    await fs.writeFile(getRecentPath(), JSON.stringify(next, null, 2), 'utf-8')
-  } catch {
-    // 忽略写入异常
+  const run = async (): Promise<RecentFileItem[]> => {
+    const existing = await listRecentFiles()
+    const norm = pathKey(item.filePath)
+    const filtered = existing.filter((x) => pathKey(x.filePath) !== norm)
+    const next: RecentFileItem[] = [
+      { ...item, openedAt: Date.now() },
+      ...filtered,
+    ].slice(0, MAX_RECENT)
+    try {
+      await atomicWrite(getRecentPath(), JSON.stringify(next, null, 2))
+    } catch {
+      // 忽略写入异常
+    }
+    return next
   }
-  return next
+  const p = recentQueue.catch(() => {}).then(run)
+  recentQueue = p
+  return p
 }
 
 /** 清空最近打开记录 */
 export async function clearRecentFiles(): Promise<boolean> {
-  try {
-    await fs.writeFile(getRecentPath(), '[]', 'utf-8')
-    return true
-  } catch {
-    return false
-  }
+  const p = recentQueue.catch(() => {}).then(async () => {
+    try {
+      await atomicWrite(getRecentPath(), '[]')
+      return true
+    } catch {
+      return false
+    }
+  })
+  recentQueue = p
+  return p
 }
 
-/** 保存未导出的工作区草稿 */
+/** 保存未导出的工作区草稿（串行 + 原子写） */
 export async function saveWorkspaceDraft(draft: WorkspaceDraft): Promise<boolean> {
-  if (!draft.pdfFilePath || draft.pdfFilePath.startsWith('virtual:')) return false
-  try {
-    await fs.writeFile(getDraftPath(), JSON.stringify(draft, null, 2), 'utf-8')
-    return true
-  } catch {
-    return false
-  }
+  const hasRealTabs = Array.isArray(draft.tabs) && draft.tabs.some((t) => t.pdfFilePath && !t.pdfFilePath.startsWith('virtual:'))
+  if ((!draft.pdfFilePath || draft.pdfFilePath.startsWith('virtual:')) && !hasRealTabs) return false
+  const p = draftQueue.catch(() => {}).then(async () => {
+    try {
+      await atomicWrite(getDraftPath(), JSON.stringify(draft, null, 2))
+      return true
+    } catch {
+      return false
+    }
+  })
+  draftQueue = p
+  return p
 }
 
-/** 读取未导出草稿（若原 PDF 已不存在则自动返回 null） */
+/** 读取未导出草稿（支持多标签过滤存在的文件，避免主标签丢失阻断其余有效标签恢复） */
 export async function loadWorkspaceDraft(): Promise<WorkspaceDraft | null> {
   try {
     const raw = await fs.readFile(getDraftPath(), 'utf-8')
     const parsed = JSON.parse(raw) as WorkspaceDraft
     if (!parsed || typeof parsed.pdfFilePath !== 'string') return null
+
+    if (Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
+      const validTabs = parsed.tabs.filter((t) => {
+        if (!t || typeof t.pdfFilePath !== 'string' || t.pdfFilePath.startsWith('virtual:')) return false
+        try {
+          return fsSync.existsSync(t.pdfFilePath)
+        } catch {
+          return false
+        }
+      })
+      if (validTabs.length === 0) return null
+      const primary =
+        validTabs.find((t) => parsed.activeFilePath && pathKey(t.pdfFilePath) === pathKey(parsed.activeFilePath)) ||
+        validTabs[0]
+      return {
+        ...parsed,
+        pdfFilePath: primary.pdfFilePath,
+        pdfFileName: primary.pdfFileName,
+        pageStamps: primary.pageStamps || {},
+        crossPageStamps: primary.crossPageStamps || [],
+        watermark: primary.watermark || parsed.watermark,
+        activeFilePath: primary.pdfFilePath,
+        tabs: validTabs,
+      }
+    }
+
     if (!fsSync.existsSync(parsed.pdfFilePath)) return null
     return parsed
   } catch {
@@ -95,15 +161,19 @@ export async function loadWorkspaceDraft(): Promise<WorkspaceDraft | null> {
 
 /** 清除草稿（导出成功或用户忽略后调用） */
 export async function clearWorkspaceDraft(): Promise<boolean> {
-  try {
-    await fs.unlink(getDraftPath())
-    return true
-  } catch {
-    return true
-  }
+  const p = draftQueue.catch(() => {}).then(async () => {
+    try {
+      await fs.unlink(getDraftPath())
+      return true
+    } catch {
+      return true
+    }
+  })
+  draftQueue = p
+  return p
 }
 
-/** 检查 GitHub Releases 最新版本（断网或限流时返回友好错误不抛异常） */
+/** 检查 GitHub Releases 最新版本（8 秒超时，断网或限流时返回友好错误不抛异常） */
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   const currentVersion = app.getVersion()
   try {
@@ -112,6 +182,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
         Accept: 'application/vnd.github+json',
         'User-Agent': `StampDesk/${currentVersion}`,
       },
+      signal: AbortSignal.timeout(8000),
     })
     if (!resp.ok) {
       return {

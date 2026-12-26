@@ -57,6 +57,30 @@ Options:
 
 const VALID_DPIS = new Set([150, 200, 300])
 
+const KNOWN_OPTIONS = new Set([
+  '--cli',
+  '--flatten',
+  '--json',
+  '--help',
+  '-h',
+  '--version',
+  '-v',
+  '--input',
+  '-i',
+  '--output',
+  '-o',
+  '--input-dir',
+  '--output-dir',
+  '--template',
+  '-t',
+  '--rules',
+  '--cert',
+  '--password-env',
+  '--serial-start',
+  '--dpi',
+  '--password',
+])
+
 /** 检测 argv 是否包含 CLI 触发标记（用于跳过单实例锁与主窗口创建） */
 export function hasCliFlag(argv: string[]): boolean {
   return argv.slice(1).some((a) => a === '--cli' || a === '--help' || a === '-h' || a === '--version' || a === '-v')
@@ -69,21 +93,26 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     mode: 'gui',
     flatten: false,
     dpi: 200,
-    json: false,
+    json: args.includes('--json'),
   }
 
-  let cliRequested = false
-
-  for (let i = 0; i < args.length; i++) {
-    const token = args[i]
+  // 优先识别 --help / --version，同时保留 --json（无论前后顺序）
+  for (const token of args) {
     if (token === '--help' || token === '-h') {
       return { ...result, mode: 'help' }
     }
     if (token === '--version' || token === '-v') {
       return { ...result, mode: 'version' }
     }
+  }
+
+  const cliRequested = args.includes('--cli')
+  const isMissingValue = (next: string | undefined): boolean =>
+    !next || KNOWN_OPTIONS.has(next)
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]
     if (token === '--cli') {
-      cliRequested = true
       continue
     }
     if (token === '--flatten') {
@@ -96,64 +125,65 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     }
     if (token === '--input' || token === '-i') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --input' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --input' }
       result.input = next
       continue
     }
     if (token === '--output' || token === '-o') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --output' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --output' }
       result.output = next
       continue
     }
     if (token === '--input-dir') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --input-dir' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --input-dir' }
       result.inputDir = next
       continue
     }
     if (token === '--output-dir') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --output-dir' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --output-dir' }
       result.outputDir = next
       continue
     }
     if (token === '--template' || token === '-t') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --template' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --template' }
       result.template = next
       continue
     }
     if (token === '--rules') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --rules' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --rules' }
       result.rules = next
       continue
     }
     if (token === '--cert') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --cert' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --cert' }
       result.cert = next
       continue
     }
     if (token === '--password-env') {
       const next = args[++i]
-      if (!next) return { ...result, mode: 'error', error: 'Missing value for --password-env' }
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --password-env' }
       result.passwordEnv = next
       continue
     }
     if (token === '--serial-start') {
       const raw = args[++i]
       const n = Number(raw)
-      if (!raw || !Number.isInteger(n) || n < 0) {
+      if (!raw || KNOWN_OPTIONS.has(raw) || !Number.isInteger(n) || n < 0) {
         return { ...result, mode: 'error', error: 'Invalid --serial-start value (expected non-negative integer)' }
       }
       result.serialStart = n
       continue
     }
     if (token === '--dpi') {
-      const next = Number(args[++i])
-      if (!VALID_DPIS.has(next)) {
+      const raw = args[++i]
+      const next = Number(raw)
+      if (!raw || KNOWN_OPTIONS.has(raw) || !VALID_DPIS.has(next)) {
         return { ...result, mode: 'error', error: 'Invalid --dpi value (expected 150, 200, or 300)' }
       }
       result.dpi = next as 150 | 200 | 300

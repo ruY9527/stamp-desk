@@ -70,6 +70,7 @@ export function isValidAuditRecord(value: unknown): value is AuditRecord {
   return (
     typeof r.id === 'string' &&
     typeof r.timestamp === 'number' &&
+    Number.isFinite(r.timestamp) &&
     (r.source === 'single' || r.source === 'batch' || r.source === 'watch' || r.source === 'cli') &&
     typeof r.outputPath === 'string' &&
     (r.status === 'success' || r.status === 'failed')
@@ -172,7 +173,7 @@ export function buildAuditCsv(records: AuditRecord[]): string {
         r.sourceFilePath || '',
         r.outputPath || '',
         r.pageCount ?? 0,
-        (r.stampNames || []).join('、'),
+        (Array.isArray(r.stampNames) ? r.stampNames : []).join('、'),
         r.templateName || '',
         yesNo(r.flattened),
         yesNo(r.signed),

@@ -105,9 +105,10 @@ export function migrateLegacyWatchConfig(
   })
 }
 
-/** 路径比较归一化：统一分隔符、去尾部分隔符、Windows 下忽略大小写 */
+/** 路径比较归一化：统一分隔符、去尾部分隔符（保留 POSIX 根路径 /）、Windows 下忽略大小写 */
 export function normalizePathForCompare(p: string): string {
-  let s = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  let s = String(p || '').trim().replace(/\\/g, '/')
+  if (s.length > 1) s = s.replace(/\/+$/, '')
   if (/^[a-zA-Z]:/.test(s)) s = s.toLowerCase()
   return s
 }
@@ -201,8 +202,11 @@ export function shouldProcessWatchFile(
   if (/\.(tmp|part|crdownload|download)$/i.test(name)) return false
   if (!name.toLowerCase().endsWith('.pdf')) return false
 
-  if (rule.includePattern && rule.includePattern.trim()) {
-    if (!matchGlobPattern(name, rule.includePattern)) return false
+  if (rule.includePattern) {
+    const hasIncludeTokens = rule.includePattern
+      .split(/[,，]/)
+      .some((s) => s.trim().length > 0)
+    if (hasIncludeTokens && !matchGlobPattern(name, rule.includePattern)) return false
   }
   if (rule.excludePattern && rule.excludePattern.trim()) {
     if (matchGlobPattern(name, rule.excludePattern)) return false

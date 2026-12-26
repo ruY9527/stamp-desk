@@ -57,38 +57,54 @@ export function StampCutoutModal({ source, onClose }: StampCutoutModalProps) {
     let cancelled = false
     setProcessing(true)
     const run = async () => {
-      const img = new Image()
-      img.src = sourceUrl
-      await new Promise<void>((res) => { img.onload = () => res(); img.onerror = () => res() })
-      if (cancelled) return
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const ctx = canvas.getContext('2d')!
-      ctx.drawImage(img, 0, 0)
-      const imageData = applyCutout(ctx.getImageData(0, 0, canvas.width, canvas.height), options)
-      ctx.putImageData(imageData, 0, 0)
-
-      if (options.autoTrim) {
-        const bounds = findContentBounds(imageData)
-        if (bounds && bounds.width > 0 && bounds.height > 0) {
-          const out = document.createElement('canvas')
-          out.width = bounds.width
-          out.height = bounds.height
-          out.getContext('2d')!.drawImage(canvas, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height)
-          if (!cancelled) {
-            setResultUrl(out.toDataURL('image/png'))
-            setResultSize({ width: bounds.width, height: bounds.height })
-          }
-          setProcessing(false)
+      try {
+        const img = new Image()
+        img.src = sourceUrl
+        const loaded = await new Promise<boolean>((res) => {
+          img.onload = () => res(true)
+          img.onerror = () => res(false)
+        })
+        if (cancelled) return
+        if (!loaded || img.naturalWidth === 0 || img.naturalHeight === 0) {
+          setResultUrl('')
+          setResultSize({ width: 0, height: 0 })
+          toast.error('图片解码失败，请更换为有效的 PNG / JPG 图片')
           return
         }
+        const canvas = document.createElement('canvas')
+        canvas.width = img.naturalWidth
+        canvas.height = img.naturalHeight
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(img, 0, 0)
+        const imageData = applyCutout(ctx.getImageData(0, 0, canvas.width, canvas.height), options)
+        ctx.putImageData(imageData, 0, 0)
+
+        if (options.autoTrim) {
+          const bounds = findContentBounds(imageData)
+          if (bounds && bounds.width > 0 && bounds.height > 0) {
+            const out = document.createElement('canvas')
+            out.width = bounds.width
+            out.height = bounds.height
+            out.getContext('2d')!.drawImage(canvas, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height)
+            if (!cancelled) {
+              setResultUrl(out.toDataURL('image/png'))
+              setResultSize({ width: bounds.width, height: bounds.height })
+            }
+            return
+          }
+        }
+        if (!cancelled) {
+          setResultUrl(canvas.toDataURL('image/png'))
+          setResultSize({ width: canvas.width, height: canvas.height })
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setResultUrl('')
+          toast.error('抠图处理失败：' + (err instanceof Error ? err.message : '未知错误'))
+        }
+      } finally {
+        if (!cancelled) setProcessing(false)
       }
-      if (!cancelled) {
-        setResultUrl(canvas.toDataURL('image/png'))
-        setResultSize({ width: canvas.width, height: canvas.height })
-      }
-      setProcessing(false)
     }
     void run()
     return () => { cancelled = true }

@@ -7,6 +7,15 @@
 
 import { formatDynamicDate, formatSerialNumber, applyDateVars } from './dynamicStamp'
 import type { DynamicQrSpec } from './dynamicStamp'
+import type { QrEcLevel } from './qrEncoder'
+
+/** 各容错级别在 Version 14 Byte Mode 下的真实 UTF-8 字节上限 */
+const QR_MAX_BYTES_BY_EC: Record<QrEcLevel, number> = {
+  L: 458,
+  M: 362,
+  Q: 258,
+  H: 194,
+}
 
 export interface DynamicRenderContext {
   /** 源文件名（含或不含扩展名，统一剥离路径仅留文件名） */
@@ -60,33 +69,46 @@ export function resolveQrTemplate(
   const sha16 = (ctx.sha256 || '0000000000000000').slice(0, 16)
   const pageCountStr = String(ctx.pageCount ?? 1)
 
-  return template
-    .replace(/\{fileName\}/g, () => rawName)
-    .replace(/\{date\}/g, () => dateStr)
-    .replace(/\{datetime\}/g, () => dateTimeStr)
-    .replace(/\{serial\}/g, () => serialFull)
-    .replace(/\{sha256_16\}/g, () => sha16)
-    .replace(/\{pageCount\}/g, () => pageCountStr)
-    .replace(/\{YYYY\}/g, () => String(date.getFullYear()))
-    .replace(/\{MM\}/g, () => pad2(date.getMonth() + 1))
-    .replace(/\{DD\}/g, () => pad2(date.getDate()))
+  const replacements: Record<string, string> = {
+    fileName: rawName,
+    date: dateStr,
+    datetime: dateTimeStr,
+    serial: serialFull,
+    sha256_16: sha16,
+    pageCount: pageCountStr,
+    YYYY: String(date.getFullYear()),
+    MM: pad2(date.getMonth() + 1),
+    DD: pad2(date.getDate()),
+  }
+
+  return template.replace(
+    /\{(fileName|date|datetime|serial|sha256_16|pageCount|YYYY|MM|DD)\}/g,
+    (_, key: string) => replacements[key]
+  )
 }
 
 /**
- * 检查二维码内容字节数是否超限或偏密。
- * - > 300 字节：告警（打印后手机扫码率下降）
- * - > 420 字节：超出编码器安全上限
+ * 检查二维码内容字节数是否超限或偏密（按容错级别真实容量上限判定）。
  */
-export function checkQrContentDensity(content: string): {
+export function checkQrContentDensity(
+  content: string,
+  ecLevel: QrEcLevel = 'M'
+): {
   bytes: number
   level: 'ok' | 'warn' | 'overflow'
   message?: string
 } {
   const bytes = utf8ByteLength(content)
-  if (bytes > 420) {
-    return { bytes, level: 'overflow', message: `内容 ${bytes} 字节超出上限（420 字节），请精简内容` }
+  const maxBytes = QR_MAX_BYTES_BY_EC[ecLevel] ?? QR_MAX_BYTES_BY_EC.M
+  const warnBytes = Math.min(300, Math.floor(maxBytes * 0.75))
+  if (bytes > maxBytes) {
+    return {
+      bytes,
+      level: 'overflow',
+      message: `内容 ${bytes} 字节超出容错级别 ${ecLevel} 上限（${maxBytes} 字节），请精简内容或降低容错级别`,
+    }
   }
-  if (bytes > 300) {
+  if (bytes > warnBytes) {
     return { bytes, level: 'warn', message: `内容较长（${bytes} 字节），打印缩小时可能影响扫码率` }
   }
   return { bytes, level: 'ok' }

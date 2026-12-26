@@ -12,6 +12,7 @@ import { PdfPasswordModal } from './PdfPasswordModal'
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { resolveCrossPageIndices } from '../../../core/pdfMath'
+import { isStampPinProtected } from '../../../core/stampPin'
 import { watermarkPreviewStyle } from '../utils/watermarkDraw'
 import type { SnapLine } from '../utils/alignment'
 import type { CrossPageStampConfig, StampConfig } from '@shared/index'
@@ -43,6 +44,7 @@ export function PdfPreview() {
   const setZoom = useStampStore((s) => s.setZoom)
   const pdfPassword = useStampStore((s) => s.pdfPassword)
   const setPdfPassword = useStampStore((s) => s.setPdfPassword)
+  const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
   // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
@@ -52,13 +54,24 @@ export function PdfPreview() {
   // 【FEAT-25】空白处拖拽框选多枚印章
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
   const marqueeMovedRef = useRef(false)
+  const marqueeCleanupRef = useRef<(() => void) | null>(null)
+  const activeRenderTaskRef = useRef<pdfjsLib.RenderTask | null>(null)
   // 【FEAT-26】双击画布自由文字章时的二次编辑对象
   const [editingTextConfig, setEditingTextConfig] = useState<StampConfig | null>(null)
-  // 【FEAT-36】受保护 PDF 密码输入弹窗状态
+  // 【FEAT-36】受保护 PDF 密码输入弹窗状态（passwordAttempt 保证重复提交同一错误密码也能重触发）
+  const [passwordAttempt, setPasswordAttempt] = useState(0)
   const [passwordPrompt, setPasswordPrompt] = useState<{ open: boolean; incorrect: boolean }>({
     open: false,
     incorrect: false,
   })
+
+  // 组件卸载时确保清理残留的 window 级框选监听
+  useEffect(() => {
+    return () => {
+      marqueeCleanupRef.current?.()
+      marqueeCleanupRef.current = null
+    }
+  }, [])
 
   // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态），传副本防 Worker detach
   useEffect(() => {
@@ -92,27 +105,40 @@ export function PdfPreview() {
       cancelled = true
       loadingTask.destroy()
     }
-  }, [pdfBuffer, pdfPassword])
+  }, [pdfBuffer, pdfPassword, passwordAttempt])
 
-  // 渲染当前页面：BUG-08 切换页码/缩放时取消上一次渲染任务，避免竞态覆盖
+  // 渲染当前页面：串行等待旧 RenderTask 取消完成后再重绘，避免 pdf.js 报同一 canvas 并发渲染白屏
   useEffect(() => {
     if (!pdfDoc || !canvasRef.current) return
 
     let cancelled = false
-    let renderTask: pdfjsLib.RenderTask | null = null
 
     const renderPage = async () => {
       setRendering(true)
       try {
+        const prevTask = activeRenderTaskRef.current
+        if (prevTask) {
+          try {
+            prevTask.cancel()
+          } catch {
+            // 忽略已结束任务取消错误
+          }
+          await prevTask.promise.catch(() => {})
+          if (activeRenderTaskRef.current === prevTask) {
+            activeRenderTaskRef.current = null
+          }
+        }
+        if (cancelled || !canvasRef.current) return
+
         const page = await pdfDoc.getPage(currentPage + 1) // pdf.js 页码从1开始
-        if (cancelled) return
+        if (cancelled || !canvasRef.current) return
 
         const dpr = window.devicePixelRatio || 1
         // CSS 视口用于布局与坐标换算；渲染视口按 DPR 放大保证高清（BUG-12）
         const cssViewport = page.getViewport({ scale: zoom })
         const renderViewport = page.getViewport({ scale: zoom * dpr })
 
-        const canvas = canvasRef.current!
+        const canvas = canvasRef.current
         const context = canvas.getContext('2d')!
         canvas.width = Math.floor(renderViewport.width)
         canvas.height = Math.floor(renderViewport.height)
@@ -126,14 +152,21 @@ export function PdfPreview() {
         const ptViewport = page.getViewport({ scale: 1 })
         setCurrentPageSizePt({ widthPt: ptViewport.width, heightPt: ptViewport.height })
 
-        renderTask = page.render({
+        const renderTask = page.render({
           canvasContext: context,
           viewport: renderViewport,
         })
+        activeRenderTaskRef.current = renderTask
         await renderTask.promise
+        if (activeRenderTaskRef.current === renderTask) {
+          activeRenderTaskRef.current = null
+        }
       } catch (err) {
         // 故意取消渲染属于正常流程，忽略
-        if (!cancelled) console.error('渲染PDF页面失败:', err)
+        const name = (err as { name?: string })?.name
+        if (!cancelled && name !== 'RenderingCancelledException') {
+          console.error('渲染PDF页面失败:', err)
+        }
       } finally {
         if (!cancelled) setRendering(false)
       }
@@ -143,9 +176,8 @@ export function PdfPreview() {
 
     return () => {
       cancelled = true
-      // 取消尚未完成的渲染任务，防止旧页面绘制到新 canvas（BUG-08）
       try {
-        renderTask?.cancel()
+        activeRenderTaskRef.current?.cancel()
       } catch {
         // 任务已结束时 cancel 可能抛错，忽略
       }
@@ -200,6 +232,7 @@ export function PdfPreview() {
 
       const config = stampConfigs.find((c) => c.id === selectedStampId)
       if (!config) return
+      if (isStampPinProtected(config) && !unlockedStampIds.includes(config.id)) return
 
       // 印章默认占页面 CSS 宽度的 15%
       const stampNormWidth = 0.15
@@ -221,7 +254,7 @@ export function PdfPreview() {
 
       placeStamp(currentPage, { stampConfigId: selectedStampId, position })
     },
-    [selectedStampId, canvasSize, stampConfigs, currentPage, placeStamp]
+    [selectedStampId, canvasSize, stampConfigs, unlockedStampIds, currentPage, placeStamp, selectPlacedStamp]
   )
 
   const currentPageStamps = pageStamps[currentPage] || []
@@ -302,9 +335,16 @@ export function PdfPreview() {
       }
     }
 
-    const onUp = (ev: MouseEvent) => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      if (marqueeCleanupRef.current === cleanup) {
+        marqueeCleanupRef.current = null
+      }
+    }
+
+    const onUp = (ev: MouseEvent) => {
+      cleanup()
       if (marqueeMovedRef.current) {
         const endX = Math.max(0, Math.min(canvasSize.width, ev.clientX - rect.left))
         const endY = Math.max(0, Math.min(canvasSize.height, ev.clientY - rect.top))
@@ -320,10 +360,16 @@ export function PdfPreview() {
           })
           .map((s) => s.id)
         setSelectedPlacedStamps(hits)
+        // 若在画布外松手不会触发容器 onClick，需异步复位避免吞掉下一次点击
+        window.setTimeout(() => {
+          marqueeMovedRef.current = false
+        }, 0)
       }
       setMarquee(null)
     }
 
+    marqueeCleanupRef.current?.()
+    marqueeCleanupRef.current = cleanup
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   }
@@ -432,7 +478,10 @@ export function PdfPreview() {
         <PdfPasswordModal
           fileName={pdfFile?.fileName}
           incorrect={passwordPrompt.incorrect}
-          onSubmit={(pwd) => setPdfPassword(pwd)}
+          onSubmit={(pwd) => {
+            setPdfPassword(pwd)
+            setPasswordAttempt((n) => n + 1)
+          }}
           onCancel={() => {
             setPasswordPrompt({ open: false, incorrect: false })
             setPdfPassword(null)

@@ -6,7 +6,7 @@
  * - 点击「定位」在文件管理器中显示输出文件；
  * - 「导出台账 (CSV)」使用 src/core/auditExport 生成的 UTF-8 BOM 文本，Excel 直开不乱码。
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   X,
   Search,
@@ -30,6 +30,7 @@ const SOURCE_OPTIONS: Array<{ value: AuditSource | 'all'; label: string }> = [
   { value: 'single', label: '单文件' },
   { value: 'batch', label: '批量' },
   { value: 'watch', label: '热文件夹' },
+  { value: 'cli', label: '命令行 CLI' },
 ]
 
 /** 日期字符串（YYYY-MM-DD）→ 当天 00:00 的时间戳 */
@@ -56,17 +57,35 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
   const [exporting, setExporting] = useState(false)
+  const mountedRef = useRef(true)
+  const reloadSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const safeClose = () => {
+    if (!exporting) onClose()
+  }
 
   /** 加载全部台账（主进程默认返回最新 2000 条） */
   const reload = async (): Promise<void> => {
+    const seq = ++reloadSeqRef.current
     setLoading(true)
     try {
       const list = await window.electronAPI.queryAuditRecords({})
+      if (!mountedRef.current || seq !== reloadSeqRef.current) return
       setRecords(list)
     } catch (err) {
+      if (!mountedRef.current || seq !== reloadSeqRef.current) return
       toast.error('读取台账失败：' + (err instanceof Error ? err.message : '未知错误'))
     } finally {
-      setLoading(false)
+      if (mountedRef.current && seq === reloadSeqRef.current) {
+        setLoading(false)
+      }
     }
   }
 
@@ -102,7 +121,7 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
     } catch (err) {
       toast.error('导出失败：' + (err instanceof Error ? err.message : '未知错误'))
     } finally {
-      setExporting(false)
+      if (mountedRef.current) setExporting(false)
     }
   }
 
@@ -115,19 +134,24 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
       danger: true,
     })
     if (!ok) return
-    const done = await window.electronAPI.clearAuditRecords()
-    if (done) {
-      setRecords([])
-      toast.info('台账已清空')
-    } else {
-      toast.error('清空台账失败')
+    try {
+      const done = await window.electronAPI.clearAuditRecords()
+      if (!mountedRef.current) return
+      if (done) {
+        setRecords([])
+        toast.info('台账已清空')
+      } else {
+        toast.error('清空台账失败')
+      }
+    } catch (err) {
+      toast.error('清空台账失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
   }
 
   const successCount = filtered.filter((r) => r.status === 'success').length
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={safeClose}>
       <div
         className="w-[900px] max-h-[86vh] flex flex-col bg-white dark:bg-card dark:text-foreground rounded-xl shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -143,14 +167,16 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
           <div className="flex items-center gap-1">
             <button
               onClick={() => void reload()}
-              className="p-1.5 text-gray-500 hover:text-gray-800 dark:text-muted-foreground dark:hover:text-foreground"
+              disabled={loading || exporting}
+              className="p-1.5 text-gray-500 hover:text-gray-800 dark:text-muted-foreground dark:hover:text-foreground disabled:opacity-40"
               title="刷新"
             >
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
             </button>
             <button
-              onClick={onClose}
-              className="p-1.5 text-gray-500 hover:text-gray-800 dark:text-muted-foreground dark:hover:text-foreground"
+              onClick={safeClose}
+              disabled={exporting}
+              className="p-1.5 text-gray-500 hover:text-gray-800 dark:text-muted-foreground dark:hover:text-foreground disabled:opacity-40"
             >
               <X size={17} />
             </button>
@@ -217,7 +243,7 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
             </button>
             <button
               onClick={() => void handleClear()}
-              disabled={records.length === 0}
+              disabled={records.length === 0 || loading || exporting}
               className="px-2.5 py-1 text-xs border border-red-200 text-red-600 rounded hover:bg-red-50 disabled:opacity-40 flex items-center gap-1 dark:border-red-900 dark:hover:bg-red-950/40"
             >
               <Trash2 size={12} /> 清空
@@ -265,7 +291,9 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
                             ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
                             : r.source === 'batch'
                               ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300'
-                              : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+                              : r.source === 'cli'
+                                ? 'bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-300'
+                                : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
                         }`}
                       >
                         {AUDIT_SOURCE_LABELS[r.source]}

@@ -15,6 +15,38 @@ import type { StampConfig, StampTemplate, StampBundle, WatchConfig, WatchRule, A
 /** templateId 白名单：仅字母、数字、下划线、连字符 */
 const TEMPLATE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/
 
+/** 按目标路径串行化写入队列，避免并发覆写与读改写竞态 */
+const writeQueues = new Map<string, Promise<unknown>>()
+
+function enqueuePathWrite<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+  const key = path.resolve(filePath).toLowerCase()
+  const prev = writeQueues.get(key) || Promise.resolve()
+  const next = prev.catch(() => {}).then(task)
+  writeQueues.set(key, next)
+  void next.finally(() => {
+    if (writeQueues.get(key) === next) writeQueues.delete(key)
+  })
+  return next
+}
+
+/** 原子写 JSON 文件（先建目录 → 写临时文件 → rename 替换，失败清理临时文件） */
+async function atomicWriteFile(filePath: string, content: string): Promise<void> {
+  const dir = path.dirname(filePath)
+  await fs.mkdir(dir, { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  try {
+    await fs.writeFile(tmpPath, content, 'utf-8')
+    await fs.rename(tmpPath, filePath)
+  } catch (err) {
+    try {
+      await fs.unlink(tmpPath)
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    throw err
+  }
+}
+
 /** 获取模板存储目录 */
 function getTemplatesDir(): string {
   return path.join(app.getPath('userData'), 'templates')
@@ -47,8 +79,7 @@ function resolveTemplatePath(templateId: string): string {
 export async function saveTemplate(template: StampTemplate): Promise<boolean> {
   try {
     const filePath = resolveTemplatePath(template.id)
-    await fs.mkdir(getTemplatesDir(), { recursive: true })
-    await fs.writeFile(filePath, JSON.stringify(template, null, 2), 'utf-8')
+    await enqueuePathWrite(filePath, () => atomicWriteFile(filePath, JSON.stringify(template, null, 2)))
     return true
   } catch {
     return false
@@ -100,11 +131,32 @@ export async function listTemplates(): Promise<StampTemplate[]> {
   }
 }
 
-/** 保存印章库 */
+/** 保存印章库（串行 + 原子写，防止大图并发截断损毁） */
 export async function saveStamps(stamps: StampConfig[]): Promise<boolean> {
   try {
-    await fs.writeFile(getStampsPath(), JSON.stringify(stamps, null, 2), 'utf-8')
+    const filePath = getStampsPath()
+    await enqueuePathWrite(filePath, () => atomicWriteFile(filePath, JSON.stringify(stamps, null, 2)))
     return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 原子更新印章库（在同一路径队列内读-改-写，供热文件夹推进编号章起始号而不覆写 GUI 新改动）
+ */
+export async function updateStampsAtomic(
+  updater: (current: StampConfig[]) => StampConfig[] | null
+): Promise<boolean> {
+  const filePath = getStampsPath()
+  try {
+    return await enqueuePathWrite(filePath, async () => {
+      const current = await loadStamps()
+      const next = updater(current)
+      if (!next) return false
+      await atomicWriteFile(filePath, JSON.stringify(next, null, 2))
+      return true
+    })
   } catch {
     return false
   }
@@ -168,7 +220,8 @@ function getWatchConfigPath(): string {
 /** 【FEAT-10】保存热文件夹配置 */
 export async function saveWatchConfig(config: WatchConfig): Promise<boolean> {
   try {
-    await fs.writeFile(getWatchConfigPath(), JSON.stringify(config, null, 2), 'utf-8')
+    const filePath = getWatchConfigPath()
+    await enqueuePathWrite(filePath, () => atomicWriteFile(filePath, JSON.stringify(config, null, 2)))
     return true
   } catch {
     return false
@@ -220,7 +273,8 @@ export async function loadWatchRules(): Promise<WatchRule[]> {
 /** 【FEAT-22】保存热文件夹规则数组 */
 export async function saveWatchRules(rules: WatchRule[]): Promise<boolean> {
   try {
-    await fs.writeFile(getWatchRulesPath(), JSON.stringify(rules, null, 2), 'utf-8')
+    const filePath = getWatchRulesPath()
+    await enqueuePathWrite(filePath, () => atomicWriteFile(filePath, JSON.stringify(rules, null, 2)))
     return true
   } catch {
     return false
@@ -232,36 +286,49 @@ function getAppPrefsPath(): string {
   return path.join(app.getPath('userData'), 'app-prefs.json')
 }
 
+function normalizePrefLocale(raw: unknown): AppPrefs['locale'] {
+  if (raw === 'zh-CN' || raw === 'en-US') return raw
+  return undefined
+}
+
 /** 【FEAT-22】读取应用偏好，缺失字段用默认值兜底（向后兼容旧版本无此文件） */
 export async function loadAppPrefs(): Promise<AppPrefs> {
   const fallback: AppPrefs = { minimizeToTray: false, trayPrompted: false, openAtLogin: false }
   try {
     const content = await fs.readFile(getAppPrefsPath(), 'utf-8')
     const parsed = JSON.parse(content) as Partial<AppPrefs>
+    const locale = normalizePrefLocale(parsed.locale)
     return {
       minimizeToTray: parsed.minimizeToTray === true,
       trayPrompted: parsed.trayPrompted === true,
       openAtLogin: parsed.openAtLogin === true,
+      ...(locale ? { locale } : {}),
     }
   } catch {
     return fallback
   }
 }
 
-/** 【FEAT-22/33】保存应用偏好（增量合并） */
+/** 【FEAT-22/33/40】保存应用偏好（串行队列内读-改-写，保留 locale 语言偏好） */
 export async function saveAppPrefs(patch: Partial<AppPrefs>): Promise<AppPrefs> {
-  const current = await loadAppPrefs()
-  const next: AppPrefs = {
-    minimizeToTray: patch.minimizeToTray ?? current.minimizeToTray,
-    trayPrompted: patch.trayPrompted ?? current.trayPrompted,
-    openAtLogin: patch.openAtLogin ?? current.openAtLogin,
-  }
-  try {
-    await fs.writeFile(getAppPrefsPath(), JSON.stringify(next, null, 2), 'utf-8')
-  } catch {
-    // 写失败仍返回内存态，避免阻断 UI
-  }
-  return next
+  const filePath = getAppPrefsPath()
+  return enqueuePathWrite(filePath, async () => {
+    const current = await loadAppPrefs()
+    const nextLocale =
+      patch.locale !== undefined ? normalizePrefLocale(patch.locale) : current.locale
+    const next: AppPrefs = {
+      minimizeToTray: patch.minimizeToTray ?? current.minimizeToTray,
+      trayPrompted: patch.trayPrompted ?? current.trayPrompted,
+      openAtLogin: patch.openAtLogin ?? current.openAtLogin,
+      ...(nextLocale ? { locale: nextLocale } : {}),
+    }
+    try {
+      await atomicWriteFile(filePath, JSON.stringify(next, null, 2))
+    } catch {
+      // 写失败仍返回内存态，避免阻断 UI
+    }
+    return next
+  })
 }
 
 /** 【FEAT-28】批量文件名自动路由规则路径 */
@@ -285,7 +352,8 @@ export async function saveRoutingRules(
   rules: import('../../core/batchRouter').BatchRoutingRule[]
 ): Promise<boolean> {
   try {
-    await fs.writeFile(getRoutingRulesPath(), JSON.stringify(rules, null, 2), 'utf-8')
+    const filePath = getRoutingRulesPath()
+    await enqueuePathWrite(filePath, () => atomicWriteFile(filePath, JSON.stringify(rules, null, 2)))
     return true
   } catch {
     return false

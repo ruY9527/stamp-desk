@@ -186,10 +186,12 @@ const ILLEGAL_FILENAME_CHARS = /[\\/:*?"<>|]/g
  * 支持占位符 {name} {date} {time} {index}；替换后清除非法字符并去除首尾空白。
  */
 export function renderNamePattern(pattern: string, ctx: NamePatternContext): string {
-  const rendered = pattern
-    .replace(/\{name\}/g, () => ctx.name)
-    .replace(/\{date\}/g, () => ctx.date)
-    .replace(/\{time\}/g, () => ctx.time)
-    .replace(/\{index\}/g, () => String(ctx.index))
+  const replacements: Record<string, string> = {
+    name: ctx.name,
+    date: ctx.date,
+    time: ctx.time,
+    index: String(ctx.index),
+  }
+  const rendered = pattern.replace(/\{(name|date|time|index)\}/g, (_, key: string) => replacements[key])
   return rendered.replace(ILLEGAL_FILENAME_CHARS, '_').trim()
 }

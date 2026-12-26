@@ -40,7 +40,8 @@ export const DEFAULT_CUTOUT_OPTIONS: CutoutOptions = {
  */
 export function applyCutout(image: ImageData, options: CutoutOptions): ImageData {
   const data = image.data
-  const { mode, colorThreshold, brightnessThreshold, feather, saturation } = options
+  const { mode, colorThreshold, brightnessThreshold, feather } = options
+  const saturation = Math.max(0.1, Number.isFinite(options.saturation) ? options.saturation : 1)
   const featherPx = Math.max(1, feather * 255)
 
   for (let i = 0; i < data.length; i += 4) {
@@ -71,7 +72,7 @@ export function applyCutout(image: ImageData, options: CutoutOptions): ImageData
     data[i + 3] = Math.round(alpha * data[i + 3])
 
     if (alpha > 0 && saturation !== 1) {
-      // 颜色增强：向纯色（红/蓝）拉近，适度增饱和
+      // 颜色增强：红/蓝模式向主色拉近，通用模式按灰度基准放大色度差
       if (mode === 'red') {
         data[i] = Math.min(255, Math.round(r * saturation))
         data[i + 1] = Math.max(0, Math.round(g / saturation))
@@ -80,6 +81,10 @@ export function applyCutout(image: ImageData, options: CutoutOptions): ImageData
         data[i + 2] = Math.min(255, Math.round(b * saturation))
         data[i] = Math.max(0, Math.round(r / saturation))
         data[i + 1] = Math.max(0, Math.round(g / saturation))
+      } else {
+        data[i] = Math.max(0, Math.min(255, Math.round(luminance + (r - luminance) * saturation)))
+        data[i + 1] = Math.max(0, Math.min(255, Math.round(luminance + (g - luminance) * saturation)))
+        data[i + 2] = Math.max(0, Math.min(255, Math.round(luminance + (b - luminance) * saturation)))
       }
     }
   }

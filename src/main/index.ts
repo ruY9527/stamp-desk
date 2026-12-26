@@ -9,9 +9,10 @@
  * - tray.ts：系统托盘常驻（FEAT-22）
  */
 
-import { app, BrowserWindow } from 'electron'
+import { app } from 'electron'
 import fs from 'fs'
-import { createWindow, getMainWindow, setupDockIcon, showMainWindow } from './window'
+import path from 'path'
+import { createWindow, getMainWindow, setOnWindowCreated, setupDockIcon, showMainWindow } from './window'
 import { registerIpcHandlers } from './ipc/registerHandlers'
 import { logService } from './services/logService'
 import { restoreWatch, stopAllRuntimes } from './services/watchService'
@@ -33,13 +34,14 @@ export function isQuitting(): boolean {
   return quitting
 }
 
-/** 【FEAT-33】从命令行参数中提取传入的 PDF 文件路径 */
-function extractPdfArg(argv: string[]): string | null {
+/** 【FEAT-33】从命令行参数中提取传入的 PDF 文件路径（支持相对路径 + workingDirectory） */
+function extractPdfArg(argv: string[], workingDirectory?: string): string | null {
   for (const arg of argv.slice(1)) {
     if (!arg || arg.startsWith('-')) continue
     if (arg.toLowerCase().endsWith('.pdf')) {
       try {
-        if (fs.existsSync(arg)) return arg
+        const resolved = workingDirectory && !path.isAbsolute(arg) ? path.resolve(workingDirectory, arg) : arg
+        if (fs.existsSync(resolved)) return resolved
       } catch {
         // 忽略无效路径
       }
@@ -50,19 +52,48 @@ function extractPdfArg(argv: string[]): string | null {
 
 let pendingExternalPdf: string | null = extractPdfArg(process.argv)
 
+function attachWindowLifecycle(win: Electron.BrowserWindow): void {
+  // 【FEAT-22】每次建窗统一绑定托盘常驻关闭拦截，避免重建窗口后失效
+  win.on('close', (event) => {
+    if (quitting) return
+    const prefs = getCachedPrefs()
+    if (!prefs.minimizeToTray) return
+    event.preventDefault()
+    createTray()
+    win.hide()
+  })
+
+  if (pendingExternalPdf) {
+    const fileToOpen = pendingExternalPdf
+    pendingExternalPdf = null
+    win.webContents.once('did-finish-load', () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, fileToOpen)
+      }
+    })
+  }
+}
+
 function dispatchExternalPdf(filePath: string): void {
-  const win = getMainWindow()
-  if (win && !win.isDestroyed()) {
-    showMainWindow()
-    if (win.webContents.isLoading()) {
-      win.webContents.once('did-finish-load', () => {
-        win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, filePath)
-      })
-    } else {
-      win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, filePath)
-    }
-  } else {
+  let win = getMainWindow()
+  if (!win || win.isDestroyed()) {
     pendingExternalPdf = filePath
+    if (app.isReady()) {
+      showMainWindow()
+    }
+    return
+  }
+  showMainWindow()
+  win = getMainWindow()
+  if (!win || win.isDestroyed()) return
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', () => {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, filePath)
+      }
+    })
+  } else {
+    win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, filePath)
   }
 }
 
@@ -74,9 +105,9 @@ const gotLock = isCliInvocation ? true : app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else if (!isCliInvocation) {
-  app.on('second-instance', (_event, argv) => {
+  app.on('second-instance', (_event, argv, workingDirectory) => {
     showMainWindow()
-    const pdfArg = extractPdfArg(argv)
+    const pdfArg = extractPdfArg(argv, workingDirectory)
     if (pdfArg) dispatchExternalPdf(pdfArg)
   })
 }
@@ -103,27 +134,10 @@ app.whenReady().then(async () => {
   // 【FEAT-22】偏好先入内存，close 事件里才能同步判断
   await loadPrefs()
   registerIpcHandlers()
+  setOnWindowCreated(attachWindowLifecycle)
   const startHidden = process.argv.includes('--hidden') && getCachedPrefs().minimizeToTray
-  const win = createWindow({ show: !startHidden })
+  createWindow({ show: !startHidden })
   if (startHidden) createTray()
-
-  if (pendingExternalPdf) {
-    const fileToOpen = pendingExternalPdf
-    pendingExternalPdf = null
-    win.webContents.once('did-finish-load', () => {
-      win.webContents.send(IpcChannels.OPEN_EXTERNAL_PDF, fileToOpen)
-    })
-  }
-
-  // 【FEAT-22】关闭窗口时按偏好缩到托盘；未开启则保持原有「关闭即退出」行为
-  win.on('close', (event) => {
-    if (quitting) return
-    const prefs = getCachedPrefs()
-    if (!prefs.minimizeToTray) return
-    event.preventDefault()
-    createTray()
-    win.hide()
-  })
 
   // 【FEAT-10/22】恢复上次启用的热文件夹规则（目录失效时只记录日志，不阻塞启动）
   await restoreWatch()
@@ -132,14 +146,14 @@ app.whenReady().then(async () => {
   if (getCachedPrefs().minimizeToTray) createTray()
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
-    }
+    // 无论窗口已销毁还是隐藏到托盘（或存在无头 worker 窗口），点击 Dock 均可靠唤出主窗口
+    showMainWindow()
   })
 })
 
-/** 所有窗口关闭时退出应用（macOS 除外）；开启托盘常驻时保持后台监控 */
+/** 所有窗口关闭时退出应用（macOS 除外）；CLI 模式与托盘常驻模式不触发自动退出 */
 app.on('window-all-closed', () => {
+  if (isCliInvocation) return
   if (process.platform !== 'darwin') {
     if (getCachedPrefs().minimizeToTray) return
     app.quit()

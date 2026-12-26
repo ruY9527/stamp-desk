@@ -32,6 +32,7 @@ import {
   migrateLegacyWatchConfig,
   findWatchDirConflict,
   shouldProcessWatchFile,
+  normalizePathForCompare,
   DEFAULT_WATCH_NAME_PATTERN,
   DEFAULT_WATCH_CONFLICT_STRATEGY,
 } from '../../core/watchRules'
@@ -67,22 +68,48 @@ interface WatchRuleRuntime {
   watcher: fs.FSWatcher | null
   /** filePath -> timer */
   debounceTimers: Map<string, NodeJS.Timeout>
-  /** 已处理文件（不移动原文件时防止重复触发） */
+  /** 已处理文件（归一化路径，不移动原文件时防止重复触发） */
   processedFiles: Set<string>
-  /** 本服务生成的输出（防止 outputDir === watchDir 时死循环） */
+  /** 本服务生成的输出（归一化路径，防止 outputDir === watchDir 时死循环） */
   generatedOutputs: Set<string>
-  /** 正在处理中的文件 */
+  /** 正在处理中的文件（归一化路径） */
   inProgress: Set<string>
+  /** 规则内串行处理队列，避免并发出重号与覆盖 stamps.json */
+  queue: Promise<void>
 }
 
 /** 规则 ID → 运行时 */
 const runtimes = new Map<string, WatchRuleRuntime>()
 /** 当前规则列表（与磁盘 watch-rules.json 同步） */
 let rules: WatchRule[] = []
-/** 是否已从磁盘加载过（避免重复迁移） */
-let rulesLoaded = false
+/** 单例加载 Promise，防止启动恢复与 IPC 并发竞态 */
+let loadPromise: Promise<void> | null = null
 /** 全局暂停标记（托盘「暂停全部监控」） */
 let allPaused = false
+
+/** 归一化路径键（兼容 Windows 盘符与大小写） */
+function watchPathKey(p: string): string {
+  return normalizePathForCompare(path.resolve(p))
+}
+
+/** 防止热文件夹输出直接覆盖源文件 */
+function ensureWatchNonSourcePath(outputPath: string, sourcePath: string): string {
+  if (watchPathKey(outputPath) === watchPathKey(sourcePath)) {
+    const dir = path.dirname(outputPath)
+    const ext = path.extname(outputPath) || '.pdf'
+    const base = path.basename(outputPath, ext)
+    return path.join(dir, `${base}_盖章_${Date.now()}${ext}`)
+  }
+  return outputPath
+}
+
+/** 判断目标文件路径是否位于目录（或其子目录）内 */
+function isInsideDir(filePath: string, dirPath: string): boolean {
+  const f = watchPathKey(filePath)
+  const d = watchPathKey(dirPath)
+  if (!f || !d) return false
+  return f === d || f.startsWith(`${d}/`)
+}
 
 /** 【FEAT-29】桌面通知 3 秒聚合缓冲区，避免大批量投递弹窗轰炸 */
 let notifyTimer: NodeJS.Timeout | null = null
@@ -217,34 +244,42 @@ function resolveTemplateDrawItems(
   return { stamps, crossPageStamps }
 }
 
-/** 处理单条规则捕获到的文件 */
+/** 处理单条规则捕获到的文件（由 runtime.queue 串行调度） */
 async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise<void> {
   const { rule } = runtime
-  const resolvedInput = path.resolve(filePath)
+  const isRuntimeActive = () => runtimes.get(rule.id) === runtime
+  if (!isRuntimeActive()) return
+  const inputKey = watchPathKey(filePath)
   const fileName = path.basename(filePath)
   if (
-    runtime.inProgress.has(resolvedInput) ||
-    runtime.processedFiles.has(resolvedInput) ||
-    runtime.generatedOutputs.has(resolvedInput)
+    runtime.inProgress.has(inputKey) ||
+    runtime.processedFiles.has(inputKey) ||
+    runtime.generatedOutputs.has(inputKey)
   ) {
     return
   }
-  runtime.inProgress.add(resolvedInput)
+  runtime.inProgress.add(inputKey)
 
+  // 移动原文件之前先计算源文件 SHA-256，保证无论成功/失败/移入 processed 或 failed 都能准确入账
+  let sourceSha: string | undefined
   try {
     const settled = await waitUntilSettled(filePath)
+    if (!isRuntimeActive()) return
     if (!settled) {
       emitLog(rule, fileName, 'failed', '文件写入未完成或已被移走')
       return
     }
 
+    sourceSha = await hashFile(filePath)
     const template = await storageService.loadTemplate(rule.templateId)
+    if (!isRuntimeActive()) return
     if (!template) {
       emitLog(rule, fileName, 'failed', `绑定模板不存在：${rule.templateId}`)
       return
     }
     const stampConfigs = await storageService.loadStamps()
     const { pageCount } = await pdfService.getPdfMeta(filePath)
+    if (!isRuntimeActive()) return
 
     // 【FEAT-29】判断是否需要拉起无头渲染器（动态章实时重绘 / 关键字定位 / 扁平化）
     const usedStampIds = new Set<string>([
@@ -257,8 +292,6 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
     )
     let dynamicOverride: Record<string, { base64: string; width: number; height: number }> | undefined
     if (dynamicConfigs.length > 0) {
-      const hasQr = dynamicConfigs.some((c) => c.dynamicSpec?.kind === 'qr')
-      const sourceSha = hasQr ? await hashFile(filePath) : undefined
       dynamicOverride = await renderDynamicStampsHeadless(
         dynamicConfigs.map((c) => ({ id: c.id, spec: c.dynamicSpec! })),
         {
@@ -269,6 +302,7 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
           date: new Date(),
         }
       )
+      if (!isRuntimeActive()) return
     }
 
     const { stamps, crossPageStamps } = resolveTemplateDrawItems(
@@ -277,11 +311,20 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       pageCount,
       dynamicOverride
     )
+    const byId = new Map(stampConfigs.map((c) => [c.id, c]))
+    const auditStampNames = new Set<string>()
+    for (const s of template.stamps || []) {
+      const cfg = byId.get(s.stampConfigId)
+      if (cfg?.name) auditStampNames.add(cfg.name)
+    }
+    for (const c of template.crossPageStamps || []) {
+      const cfg = byId.get(c.stampConfigId)
+      if (cfg?.name) auditStampNames.add(cfg.name)
+    }
 
     // 【FEAT-29】模板含关键字定位规则时通过无头渲染器解析坐标
     if (template.keywordRules && template.keywordRules.length > 0) {
       const rawBytes = await fs.promises.readFile(filePath)
-      const byId = new Map(stampConfigs.map((c) => [c.id, c]))
       const kwPositions = await searchKeywordsHeadless(
         new Uint8Array(rawBytes),
         template.keywordRules,
@@ -291,9 +334,11 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
           defaultHeight: dynamicOverride?.[c.id]?.height || c.defaultHeight,
         }))
       )
+      if (!isRuntimeActive()) return
       for (const hit of kwPositions) {
         const cfg = byId.get(hit.stampConfigId)
         if (!cfg) continue
+        if (cfg.name) auditStampNames.add(cfg.name)
         stamps.push({
           imageBase64: dynamicOverride?.[cfg.id]?.base64 || cfg.imageBase64,
           position: hit.position,
@@ -307,25 +352,30 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       crossPageStamps,
       template.watermark
     )
+    if (!isRuntimeActive()) return
 
     // 【FEAT-29】规则开启扁平化时通过无头渲染器栅格化再重建 PDF
     let flattened = false
     if (rule.flatten) {
       const pages = await rasterizePdfHeadless(pdfBytes, rule.flattenDpi || 200)
+      if (!isRuntimeActive()) return
       pdfBytes = await pdfService.createFlattenedPdf(pages)
       flattened = true
     }
 
-    // 【FEAT-22】按规则的文件名模板与冲突策略输出
+    // 【FEAT-22】按规则的文件名模板与冲突策略输出（绝不覆写源文件）
     const conflictStrategy = rule.conflictStrategy || DEFAULT_WATCH_CONFLICT_STRATEGY
-    const desired = buildOutputPath(
-      filePath,
-      {
-        outputDir: rule.outputDir,
-        namePattern: rule.namePattern || DEFAULT_WATCH_NAME_PATTERN,
-        conflictStrategy,
-      },
-      0
+    const desired = ensureWatchNonSourcePath(
+      buildOutputPath(
+        filePath,
+        {
+          outputDir: rule.outputDir,
+          namePattern: rule.namePattern || DEFAULT_WATCH_NAME_PATTERN,
+          conflictStrategy,
+        },
+        0
+      ),
+      filePath
     )
     const exists = (p: string): boolean => {
       try {
@@ -337,12 +387,13 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
     const resolvedOutput = resolveConflictPath(desired, conflictStrategy, exists)
     if (resolvedOutput === null) {
       emitLog(rule, fileName, 'failed', `同名文件已存在，按「跳过」策略未输出：${path.basename(desired)}`)
-      if (!rule.moveToProcessed) runtime.processedFiles.add(resolvedInput)
+      if (!rule.moveToProcessed) runtime.processedFiles.add(inputKey)
       return
     }
-    const outputPath = resolvedOutput
+    const outputPath = ensureWatchNonSourcePath(resolvedOutput, filePath)
+    if (!isRuntimeActive()) return
 
-    runtime.generatedOutputs.add(path.resolve(outputPath))
+    runtime.generatedOutputs.add(watchPathKey(outputPath))
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
     await fs.promises.writeFile(outputPath, pdfBytes)
 
@@ -354,38 +405,40 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
         path.join(processedDir, fileName)
       await fs.promises.rename(filePath, targetProcessed)
     } else {
-      runtime.processedFiles.add(resolvedInput)
+      runtime.processedFiles.add(inputKey)
     }
 
-    // 【FEAT-29】动态编号章处理成功后自动递增 startNumber 并持久化
-    const serialUsed = dynamicConfigs.filter((c) => c.dynamicSpec?.kind === 'serial')
-    if (serialUsed.length > 0) {
-      const updated = stampConfigs.map((c) => {
-        if (c.dynamicSpec?.kind === 'serial' && usedStampIds.has(c.id)) {
-          return {
-            ...c,
-            dynamicSpec: {
-              ...c.dynamicSpec,
-              startNumber: nextSerialStartNumber(c.dynamicSpec, 1),
-            },
+    // 【FEAT-29】动态编号章处理成功后原子递增 startNumber（读最新库修改，避免覆盖 GUI 变更）
+    const serialUsedIds = new Set(
+      dynamicConfigs.filter((c) => c.dynamicSpec?.kind === 'serial').map((c) => c.id)
+    )
+    if (serialUsedIds.size > 0) {
+      await storageService.updateStampsAtomic((latest) =>
+        latest.map((c) => {
+          if (c.dynamicSpec?.kind === 'serial' && serialUsedIds.has(c.id)) {
+            return {
+              ...c,
+              dynamicSpec: {
+                ...c.dynamicSpec,
+                startNumber: nextSerialStartNumber(c.dynamicSpec, 1),
+              },
+            }
           }
-        }
-        return c
-      })
-      await storageService.saveStamps(updated)
+          return c
+        })
+      )
     }
 
     emitLog(rule, fileName, 'success', `已盖章输出：${outputPath}`)
     queueWatchNotification(rule, 'success')
-    // 【FEAT-23】写入签章台账
+    // 【FEAT-23】写入签章台账（携带移动前计算的 sourceSha 与全部印章名）
     void appendAuditRecordFromFile({
       source: 'watch',
       sourceFilePath: filePath,
+      sourceSha256: sourceSha,
       outputPath,
       pageCount,
-      stampNames: template.stamps
-        .map((s) => stampConfigs.find((c) => c.id === s.stampConfigId)?.name || '')
-        .filter(Boolean),
+      stampNames: Array.from(auditStampNames),
       templateName: template.name,
       flattened,
       signed: false,
@@ -393,6 +446,7 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       status: 'success',
     })
   } catch (err) {
+    if (!isRuntimeActive()) return
     const message = err instanceof Error ? err.message : '未知错误'
     emitLog(rule, fileName, 'failed', message)
     queueWatchNotification(rule, 'failed')
@@ -418,12 +472,13 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
           'utf-8'
         )
       } catch {
-        runtime.processedFiles.add(resolvedInput)
+        runtime.processedFiles.add(inputKey)
       }
     }
     void appendAuditRecordFromFile({
       source: 'watch',
       sourceFilePath: filePath,
+      sourceSha256: sourceSha,
       outputPath: '',
       pageCount: 0,
       stampNames: [],
@@ -432,7 +487,7 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       error: message,
     })
   } finally {
-    runtime.inProgress.delete(resolvedInput)
+    runtime.inProgress.delete(inputKey)
   }
 }
 
@@ -446,23 +501,34 @@ function startRuntime(rule: WatchRule): void {
     processedFiles: new Set(),
     generatedOutputs: new Set(),
     inProgress: new Set(),
+    queue: Promise.resolve(),
   }
+  const outputSubdirInsideWatch =
+    !!rule.outputDir &&
+    watchPathKey(rule.outputDir) !== watchPathKey(rule.watchDir) &&
+    isInsideDir(rule.outputDir, rule.watchDir)
+
   try {
     runtime.watcher = fs.watch(rule.watchDir, { recursive: !!rule.recursive }, (_eventType, filename) => {
       if (!filename) return
       const rel = String(filename)
       // 忽略 processed/ 与 failed/ 隔离目录内的文件事件
       if (/^(processed|failed)[\\/]/i.test(rel)) return
+      const fullPath = path.join(rule.watchDir, rel)
+      // 递归监控时，若 outputDir 设在 watchDir 子目录内，排除其输出事件防二次盖章
+      if (outputSubdirInsideWatch && isInsideDir(fullPath, rule.outputDir)) return
       const base = path.basename(rel)
       if (!shouldProcessWatchFile(base, rule)) return
-      const fullPath = path.join(rule.watchDir, rel)
-      const existing = runtime.debounceTimers.get(fullPath)
+      const fullKey = watchPathKey(fullPath)
+      const existing = runtime.debounceTimers.get(fullKey)
       if (existing) clearTimeout(existing)
       const timer = setTimeout(() => {
-        runtime.debounceTimers.delete(fullPath)
-        void processFile(runtime, fullPath)
+        runtime.debounceTimers.delete(fullKey)
+        runtime.queue = runtime.queue
+          .catch(() => {})
+          .then(() => processFile(runtime, fullPath))
       }, DEBOUNCE_MS)
-      runtime.debounceTimers.set(fullPath, timer)
+      runtime.debounceTimers.set(fullKey, timer)
     })
     runtime.watcher.on('error', (err) => {
       emitLog(rule, '', 'failed', `监控出错：${err instanceof Error ? err.message : String(err)}`)
@@ -491,9 +557,16 @@ function stopRuntime(ruleId: string): void {
   runtimes.delete(ruleId)
 }
 
-/** 停止全部规则运行时（保留规则配置） */
+/** 停止全部规则运行时（保留规则配置），并清理待发的聚合通知定时器 */
 export function stopAllRuntimes(): void {
   for (const id of Array.from(runtimes.keys())) stopRuntime(id)
+  if (notifyTimer) {
+    clearTimeout(notifyTimer)
+    notifyTimer = null
+  }
+  notifyOkCount = 0
+  notifyFailCount = 0
+  notifyLastRuleName = ''
 }
 
 /** 整体暂停全部监控（托盘菜单） */
@@ -517,22 +590,27 @@ export function isPaused(): boolean {
 }
 
 /**
- * 从磁盘加载规则，并完成 v1.1 单条配置迁移（只做一次）。
+ * 从磁盘加载规则，并完成 v1.1 单条配置迁移（用单例 Promise 保证并发调用共享同一次加载）。
  */
 async function ensureRulesLoaded(): Promise<void> {
-  if (rulesLoaded) return
-  rulesLoaded = true
+  if (!loadPromise) {
+    loadPromise = (async () => {
+      const stored = await storageService.loadWatchRules()
+      const legacy = await storageService.loadWatchConfig()
+      const migrated = migrateLegacyWatchConfig(legacy, stored)
+      rules = migrated ? [...stored, migrated] : stored
 
-  const stored = await storageService.loadWatchRules()
-  const legacy = await storageService.loadWatchConfig()
-  const migrated = migrateLegacyWatchConfig(legacy, stored)
-  rules = migrated ? [...stored, migrated] : stored
-
-  if (migrated) {
-    await storageService.saveWatchRules(rules)
-    // 迁移完成后清理旧文件，避免下次重复迁移
-    await storageService.clearWatchConfig()
+      if (migrated) {
+        await storageService.saveWatchRules(rules)
+        // 迁移完成后清理旧文件，避免下次重复迁移
+        await storageService.clearWatchConfig()
+      }
+    })().catch((err) => {
+      loadPromise = null
+      throw err
+    })
   }
+  return loadPromise
 }
 
 /** 持久化并返回最新规则列表 */
@@ -648,8 +726,9 @@ export async function startWatch(config: WatchConfig): Promise<void> {
 }
 
 /** 【FEAT-10 兼容】旧版停止监控：停用并释放全部规则 */
-export function stopWatch(): void {
+export async function stopWatch(): Promise<void> {
+  await ensureRulesLoaded()
   stopAllRuntimes()
   rules = rules.map((r) => ({ ...r, enabled: false }))
-  void storageService.saveWatchRules(rules)
+  await storageService.saveWatchRules(rules)
 }

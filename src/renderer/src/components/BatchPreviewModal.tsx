@@ -14,6 +14,7 @@ import { searchKeywordAnchors } from '../utils/pdfTextSearch'
 import { resolveStampImage } from '../utils/dynamicStampDraw'
 import { resolveCrossPageIndices, mmSizeToNormalized } from '../../../core/pdfMath'
 import { watermarkPreviewStyle } from '../utils/watermarkDraw'
+import { toImageDataUrl } from '../utils/file'
 import type { BatchTask, StampItem, CrossPageStampInput, WatermarkConfig } from '@shared/index'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -31,6 +32,7 @@ export function BatchPreviewModal({ task, indexOffset, onClose }: BatchPreviewMo
   const templates = useStampStore((s) => s.templates)
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const activeRenderTaskRef = useRef<pdfjsLib.RenderTask | null>(null)
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -38,6 +40,7 @@ export function BatchPreviewModal({ task, indexOffset, onClose }: BatchPreviewMo
   const [pageCount, setPageCount] = useState(1)
   const [currentPage, setCurrentPage] = useState(0)
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
+  const [renderScale, setRenderScale] = useState(0.85)
 
   const [resolvedStamps, setResolvedStamps] = useState<StampItem[]>([])
   const [resolvedCross, setResolvedCross] = useState<CrossPageStampInput[]>([])
@@ -163,29 +166,57 @@ export function BatchPreviewModal({ task, indexOffset, onClose }: BatchPreviewMo
     if (!pdfDoc || !canvasRef.current) return
     let cancelled = false
     const render = async () => {
-      const page = await pdfDoc.getPage(currentPage + 1)
-      if (cancelled) return
-      const pt = page.getViewport({ scale: 1 })
-      const scale = Math.min(540 / pt.width, 620 / pt.height)
-      const dpr = window.devicePixelRatio || 1
-      const cssVp = page.getViewport({ scale })
-      const renderVp = page.getViewport({ scale: scale * dpr })
-      const canvas = canvasRef.current!
-      canvas.width = Math.floor(renderVp.width)
-      canvas.height = Math.floor(renderVp.height)
-      canvas.style.width = `${cssVp.width}px`
-      canvas.style.height = `${cssVp.height}px`
-      setCanvasSize({ width: cssVp.width, height: cssVp.height })
-      await page.render({ canvasContext: canvas.getContext('2d')!, viewport: renderVp }).promise
+      try {
+        const prev = activeRenderTaskRef.current
+        if (prev) {
+          try {
+            prev.cancel()
+          } catch {
+            // ignore
+          }
+          await prev.promise.catch(() => {})
+          if (activeRenderTaskRef.current === prev) activeRenderTaskRef.current = null
+        }
+        if (cancelled || !canvasRef.current) return
+
+        const page = await pdfDoc.getPage(currentPage + 1)
+        if (cancelled || !canvasRef.current) return
+        const pt = page.getViewport({ scale: 1 })
+        const scale = Math.min(540 / pt.width, 620 / pt.height)
+        const dpr = window.devicePixelRatio || 1
+        const cssVp = page.getViewport({ scale })
+        const renderVp = page.getViewport({ scale: scale * dpr })
+        const canvas = canvasRef.current
+        canvas.width = Math.floor(renderVp.width)
+        canvas.height = Math.floor(renderVp.height)
+        canvas.style.width = `${cssVp.width}px`
+        canvas.style.height = `${cssVp.height}px`
+        setCanvasSize({ width: cssVp.width, height: cssVp.height })
+        setRenderScale(scale)
+        const renderTask = page.render({ canvasContext: canvas.getContext('2d')!, viewport: renderVp })
+        activeRenderTaskRef.current = renderTask
+        await renderTask.promise
+        if (activeRenderTaskRef.current === renderTask) activeRenderTaskRef.current = null
+      } catch (err) {
+        const name = (err as { name?: string })?.name
+        if (!cancelled && name !== 'RenderingCancelledException') {
+          console.error('批量预检渲染失败:', err)
+        }
+      }
     }
     void render()
     return () => {
       cancelled = true
+      try {
+        activeRenderTaskRef.current?.cancel()
+      } catch {
+        // ignore
+      }
     }
   }, [pdfDoc, currentPage])
 
   const pageStamps = resolvedStamps.filter((s) => s.position.pageIndex === currentPage)
-  const wmStyle = resolvedWatermark?.enabled ? watermarkPreviewStyle(resolvedWatermark, 0.85) : null
+  const wmStyle = resolvedWatermark?.enabled ? watermarkPreviewStyle(resolvedWatermark, renderScale) : null
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
@@ -260,7 +291,7 @@ export function BatchPreviewModal({ task, indexOffset, onClose }: BatchPreviewMo
                 pageStamps.map((s, idx) => (
                   <img
                     key={idx}
-                    src={`data:image/png;base64,${s.imageBase64}`}
+                    src={toImageDataUrl(s.imageBase64)}
                     alt="预检印章"
                     className="absolute pointer-events-none object-fill"
                     style={{

@@ -23,7 +23,7 @@ import type { WatermarkConfig, FlattenPage, PdfPageOp, ImageToPdfMode, BatchSecu
 import { buildOutputPath, resolveConflictPath } from '../../core/batchOutput'
 import type { BatchOutputOptions } from '../../core/batchOutput'
 // 【FEAT-20】页序变换纯函数
-import { applyPageOps, rotatePageAngle } from '../../core/pageOrder'
+import { identityOrder, rotatePageAngle } from '../../core/pageOrder'
 // 【FEAT-17】批量流水线内的数字签名
 import * as signatureService from './signatureService'
 
@@ -89,29 +89,53 @@ function isJpeg(bytes: Buffer): boolean {
 }
 
 /**
- * 【BUG-08】统一加载 PDF：忽略加密标志并给出中文可读错误
+ * 【BUG-08】统一加载 PDF：默认拒绝加密 PDF（防止 ignoreEncryption 静默产出损坏/空白 PDF），
+ * 仅在只读探测元数据/交由 pdf.js 密码弹窗解密预览时显式传入 allowEncrypted=true。
  * @param buffer PDF 文件字节
  */
-export async function loadPdfDocument(buffer: Buffer): Promise<PDFDocument> {
+export async function loadPdfDocument(
+  buffer: Buffer,
+  options: { allowEncrypted?: boolean } = {}
+): Promise<PDFDocument> {
   try {
-    return await PDFDocument.load(buffer, { ignoreEncryption: true })
+    const doc = await PDFDocument.load(buffer, { ignoreEncryption: Boolean(options.allowEncrypted) })
+    if (!options.allowEncrypted && doc.isEncrypted) {
+      throw new Error('该 PDF 文件已加密保护，暂不支持直接矢量盖章或修改（请使用扁平化导出或先解除密码）')
+    }
+    return doc
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
+    if (message.includes('已加密保护')) throw err
     if (/encrypt|password|decrypt/i.test(message)) {
-      throw new Error('该 PDF 文件已加密保护，暂不支持直接盖章')
+      throw new Error('该 PDF 文件已加密保护，暂不支持直接矢量盖章或修改（请使用扁平化导出或先解除密码）')
     }
     throw new Error(`PDF 文件读取失败：${message}`)
   }
 }
 
 /**
- * 【BUG-08 兼容】读取页面自带旋转角度，换算绘制时的视觉宽高
- * pdf-lib 的 getSize() 返回的是 MediaBox 尺寸；若 /Rotate 为 90/270，
- * 视觉上的宽高互换，预览（pdf.js viewport）与导出必须一致。
- * @returns 视觉宽高（已考虑 /Rotate）
+ * 计算页面实际可见区域（CropBox 与 MediaBox 的交集，含非零原点偏移），与 pdf.js viewport 严格对齐。
+ */
+function getVisiblePageBox(page: PDFPage): { x: number; y: number; width: number; height: number } {
+  const media = page.getMediaBox()
+  const crop = page.getCropBox()
+  const x1 = Math.max(media.x, crop.x)
+  const y1 = Math.max(media.y, crop.y)
+  const x2 = Math.min(media.x + media.width, crop.x + crop.width)
+  const y2 = Math.min(media.y + media.height, crop.y + crop.height)
+  if (x2 > x1 && y2 > y1) {
+    return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+  }
+  return media
+}
+
+/**
+ * 【BUG-08 兼容】读取页面可见区域与自带旋转角度，换算绘制时的视觉宽高。
+ * 视觉上的宽高在 /Rotate 为 90/270 时互换，与 pdf.js viewport 保持一致。
+ * @returns 视觉宽高（已考虑 CropBox 与 /Rotate）
  */
 export function getVisualPageSize(page: PDFPage): { width: number; height: number; rotation: number; swap: boolean } {
-  const { width, height } = page.getSize()
+  const { width, height } = getVisiblePageBox(page)
   const rotation = ((page.getRotation().angle % 360) + 360) % 360
   const swap = rotation === 90 || rotation === 270
   // 视觉宽高：旋转 90/270 时宽高互换
@@ -187,7 +211,7 @@ function visualRectToDrawParams(
   rect: { xLeft: number; yTop: number; width: number; height: number; rotation: number },
   page: PDFPage
 ) {
-  const { width: mw, height: mh } = page.getSize() // MediaBox 尺寸
+  const box = getVisiblePageBox(page) // 可见区域（CropBox ∩ MediaBox，含非零原点）
   const { width: vw, height: vh, rotation: r } = getVisualPageSize(page) // 视觉尺寸与旋转角
 
   // 视觉矩形中心（y 向下）→ 视觉"y 向上"
@@ -197,10 +221,10 @@ function visualRectToDrawParams(
   const dvx = centerVx - vw / 2
   const dvy = centerVyUp - vh / 2
 
-  // 视觉坐标基 → MediaBox 坐标基：逆时针 r 旋转
+  // 视觉坐标基 → PDF 未旋转用户空间（以可见区域中心为原点）：逆时针 r 旋转
   const rad = (r * Math.PI) / 180
-  const centerMx = mw / 2 + Math.cos(rad) * dvx - Math.sin(rad) * dvy
-  const centerMy = mh / 2 + Math.sin(rad) * dvx + Math.cos(rad) * dvy
+  const centerMx = box.x + box.width / 2 + Math.cos(rad) * dvx - Math.sin(rad) * dvy
+  const centerMy = box.y + box.height / 2 + Math.sin(rad) * dvx + Math.cos(rad) * dvy
 
   // 印章在 MediaBox 中的逆时针角度
   const thetaDeg = r - rect.rotation
@@ -463,9 +487,11 @@ async function applyWatermark(
   const { pdfImage, info } = await getEmbeddedImage(ctx, watermark.tileImageBase64)
   const tileW = info.width || 200
   const tileH = info.height || 80
+  const rawGapX = Number.isFinite(watermark.gapX) && watermark.gapX > 0 ? watermark.gapX : 200
+  const rawGapY = Number.isFinite(watermark.gapY) && watermark.gapY > 0 ? watermark.gapY : 160
   // 间距不应小于图片本身，否则水印块重叠成一团
-  const gapX = Math.max(tileW, watermark.gapX)
-  const gapY = Math.max(tileH, watermark.gapY)
+  const gapX = Math.max(tileW, rawGapX)
+  const gapY = Math.max(tileH, rawGapY)
 
   for (const page of pages) {
     const { width: vw, height: vh } = getVisualPageSize(page)
@@ -571,19 +597,56 @@ export async function transformPdfPages(buffer: Uint8Array, ops: PdfPageOp[]): P
   const srcCount = srcDoc.getPageCount()
   if (srcCount === 0) throw new Error('PDF 没有可处理的页面')
 
-  // 页序变换：order[i] = 新文档第 i 页对应的旧页码
-  const order = applyPageOps(srcCount, ops)
-  if (order.length === 0) throw new Error('页面操作后没有剩余页面')
-
-  // 累计每页的旋转增量（多次 rotate 叠加）
+  // 单次按顺序演化 order 并映射 rotate，保证删页/调序/重排与后续旋转组合时精准作用于目标原页
+  let order = identityOrder(srcCount)
   const rotationDelta = new Map<number, number>()
+  const clampIdx = (v: number, max: number) => Math.max(0, Math.min(max, Math.round(v)))
+
   for (const op of ops) {
-    if (op.type !== 'rotate') continue
-    if (!Number.isFinite(op.delta) || op.delta === 0) continue
-    const idx = Math.round(op.pageIndex)
-    if (idx < 0 || idx >= srcCount) continue
-    rotationDelta.set(idx, (rotationDelta.get(idx) || 0) + op.delta)
+    switch (op.type) {
+      case 'delete': {
+        if (order.length <= 1) break
+        const idx = clampIdx(op.pageIndex, order.length - 1)
+        order = order.filter((_, i) => i !== idx)
+        break
+      }
+      case 'move': {
+        if (order.length === 0) break
+        const from = clampIdx(op.from, order.length - 1)
+        const to = clampIdx(op.to, order.length - 1)
+        if (from === to) break
+        const next = [...order]
+        const [moved] = next.splice(from, 1)
+        next.splice(to, 0, moved)
+        order = next
+        break
+      }
+      case 'reorder': {
+        const seen = new Set<number>()
+        const next: number[] = []
+        for (const idx of op.order) {
+          if (!Number.isFinite(idx)) continue
+          const i = Math.round(idx)
+          if (i < 0 || i >= order.length || seen.has(i)) continue
+          seen.add(i)
+          next.push(order[i])
+        }
+        if (next.length > 0) order = next
+        break
+      }
+      case 'rotate': {
+        if (order.length === 0 || !Number.isFinite(op.delta) || op.delta === 0) break
+        const idx = Math.round(op.pageIndex)
+        if (idx < 0 || idx >= order.length) break
+        const origIdx = order[idx]
+        rotationDelta.set(origIdx, (rotationDelta.get(origIdx) || 0) + op.delta)
+        break
+      }
+      default:
+        break
+    }
   }
+  if (order.length === 0) throw new Error('页面操作后没有剩余页面')
 
   const outDoc = await PDFDocument.create()
   const copied = await outDoc.copyPages(srcDoc, order)
@@ -730,19 +793,20 @@ export async function convertImagesToPdf(
 export async function getPdfMeta(filePath: string): Promise<{ pageCount: number; fileSize: number }> {
   const { readFile } = await import('fs/promises')
   const buffer = await readFile(filePath)
-  const pdfDoc = await loadPdfDocument(buffer)
+  const pdfDoc = await loadPdfDocument(buffer, { allowEncrypted: true })
   return { pageCount: pdfDoc.getPageCount(), fileSize: buffer.byteLength }
 }
 
 /**
  * 【BUG-09 / BUG-12】读取 PDF：返回 buffer、页数与真实文件大小
+ * 允许加密 PDF 返回原始字节流，由渲染进程 pdf.js 弹出密码框解密预览。
  */
 export async function readPdf(
   filePath: string
 ): Promise<{ buffer: ArrayBuffer; pageCount: number; fileSize: number }> {
   const { readFile } = await import('fs/promises')
   const buffer = await readFile(filePath)
-  const pdfDoc = await loadPdfDocument(buffer)
+  const pdfDoc = await loadPdfDocument(buffer, { allowEncrypted: true })
   const pageCount = pdfDoc.getPageCount()
   // 完全独立的 ArrayBuffer 副本，避免 detach 问题
   const ab = new ArrayBuffer(buffer.byteLength)
@@ -800,9 +864,17 @@ export function isBatchCancelled(): boolean {
   return batchCancelled
 }
 
+/** 跨平台路径比较键（Windows/macOS 大小写不敏感，防止覆写 .PDF 源文件或并发撞名） */
+function pathCompareKey(p: string): string {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved
+}
+
 /** 若目标路径与源路径相同则追加后缀，绝不覆盖源文件 */
 function ensureNonSourcePath(outputPath: string, sourcePath: string): string {
-  if (path.resolve(outputPath) === path.resolve(sourcePath)) {
+  if (pathCompareKey(outputPath) === pathCompareKey(sourcePath)) {
     const dir = path.dirname(outputPath)
     const ext = path.extname(outputPath) || '.pdf'
     const base = path.basename(outputPath, ext)
@@ -831,8 +903,8 @@ async function runOneBatchTask(
         task.pdfPath
       )
       const existsOrReserved = (p: string): boolean => {
-        const resolvedP = path.resolve(p)
-        if (reservedPaths.has(resolvedP)) return true
+        const key = pathCompareKey(p)
+        if (reservedPaths.has(key)) return true
         try { return fs.existsSync(p) } catch { return false }
       }
       const resolved = resolveConflictPath(desired, task.outputOptions.conflictStrategy, existsOrReserved)
@@ -849,7 +921,7 @@ async function runOneBatchTask(
       }
       outputPath = ensureNonSourcePath(resolved, task.pdfPath)
     }
-    reservedPaths.add(path.resolve(outputPath))
+    reservedPaths.add(pathCompareKey(outputPath))
 
     const buffer = await fs.promises.readFile(task.pdfPath)
     const pdfDoc = await loadPdfDocument(buffer)
@@ -1000,8 +1072,15 @@ export async function splitPdfToDir(
   }
   const srcDoc = await loadPdfDocument(Buffer.from(pdfBytes))
   const total = srcDoc.getPageCount()
-  await fs.promises.mkdir(outputDir, { recursive: true })
-  const cleanBase = (baseName || 'document').replace(/\.pdf$/i, '')
+  const resolvedOutDir = path.resolve(outputDir)
+  await fs.promises.mkdir(resolvedOutDir, { recursive: true })
+  const cleanBase =
+    path
+      .basename(baseName || 'document')
+      .replace(/\.pdf$/i, '')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/^\.+/, '')
+      .trim() || 'document'
   const outputs: string[] = []
 
   for (let idx = 0; idx < chunks.length; idx++) {
@@ -1015,13 +1094,17 @@ export async function splitPdfToDir(
     const lastP = valid[valid.length - 1] + 1
     const suffix = firstP === lastP ? `p${firstP}` : `p${firstP}-${lastP}`
     const target = resolveConflictPath(
-      path.join(outputDir, `${cleanBase}_拆分${idx + 1}_${suffix}.pdf`),
+      path.join(resolvedOutDir, `${cleanBase}_拆分${idx + 1}_${suffix}.pdf`),
       'rename',
       (p) => fs.existsSync(p)
     )
     if (target) {
-      await fs.promises.writeFile(target, bytes)
-      outputs.push(target)
+      const resolvedTarget = path.resolve(target)
+      if (!resolvedTarget.startsWith(resolvedOutDir + path.sep) && resolvedTarget !== resolvedOutDir) {
+        throw new Error('拆分输出路径非法')
+      }
+      await fs.promises.writeFile(resolvedTarget, bytes)
+      outputs.push(resolvedTarget)
     }
   }
   return outputs

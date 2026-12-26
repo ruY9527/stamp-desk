@@ -21,13 +21,21 @@ function isEditingTarget(target: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable
 }
 
+/** 检测是否存在打开的模态弹窗（避免画布快捷键穿透操作背景印章） */
+function hasOpenModal(): boolean {
+  return Boolean(
+    document.querySelector('[role="dialog"], [aria-modal="true"], .fixed.inset-0')
+  )
+}
+
 export function useKeyboardShortcuts() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // 文本输入态不拦截任何快捷键（含 Ctrl+Z/Y），避免撤销画布而非输入内容
-      if (isEditingTarget(e.target)) return
+      // 文本输入态或存在模态弹窗时不拦截任何画布快捷键
+      if (isEditingTarget(e.target) || hasOpenModal()) return
 
       const state = useStampStore.getState()
+      if (!state.pdfFile) return
       const mod = e.ctrlKey || e.metaKey
 
       // 撤销 / 重做
@@ -44,11 +52,13 @@ export function useKeyboardShortcuts() {
       }
 
       if (mod && e.key.toLowerCase() === 'c' && state.selectedPlacedStampId) {
+        // 若用户正在选择文本，不劫持原生复制
+        if (window.getSelection()?.toString()) return
         e.preventDefault()
         state.copySelectedStamp()
         return
       }
-      if (mod && e.key.toLowerCase() === 'v') {
+      if (mod && e.key.toLowerCase() === 'v' && state.clipboard) {
         e.preventDefault()
         state.pasteStamp()
         return
@@ -66,7 +76,7 @@ export function useKeyboardShortcuts() {
         return
       }
 
-      // 方向键微调（支持多选成组微调，自动跳过锁定印章）
+      // 方向键微调（支持多选成组微调，自动跳过锁定印章；长按连发仅首次压栈）
       const step = e.shiftKey ? STEP_FAST : STEP
       const deltas: Record<string, [number, number]> = {
         ArrowLeft: [-step, 0],
@@ -77,7 +87,7 @@ export function useKeyboardShortcuts() {
       const delta = deltas[e.key]
       if (delta && state.selectedPlacedStampIds.length > 0) {
         e.preventDefault()
-        state.nudgeSelectedStamp(delta[0], delta[1])
+        state.nudgeSelectedStamp(delta[0], delta[1], !e.repeat)
       }
     }
 

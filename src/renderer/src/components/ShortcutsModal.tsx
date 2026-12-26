@@ -19,6 +19,7 @@ const SHORTCUTS: ShortcutRow[] = [
       { keys: 'Ctrl/Cmd + Y', desc: '重做（备选）' },
       { keys: 'Ctrl/Cmd + C', desc: '复制选中的印章' },
       { keys: 'Ctrl/Cmd + V', desc: '粘贴印章' },
+      { keys: 'Ctrl/Cmd + A', desc: '全选当前页未锁定印章' },
       { keys: 'Delete / Backspace', desc: '删除选中的印章' },
     ],
   },

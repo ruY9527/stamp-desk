@@ -20,6 +20,8 @@ export function TabBar({ onOpenNewPdf }: TabBarProps) {
   const pasteLayout = useStampStore((s) => s.pasteLayout)
   const layoutClipboard = useStampStore((s) => s.layoutClipboard)
   const pdfFile = useStampStore((s) => s.pdfFile)
+  const pageStamps = useStampStore((s) => s.pageStamps)
+  const crossPageStamps = useStampStore((s) => s.crossPageStamps)
   const { t } = useI18n()
 
   if (tabs.length === 0 && !pdfFile) return null
@@ -35,10 +37,10 @@ export function TabBar({ onOpenNewPdf }: TabBarProps) {
   const handleCloseTab = async (tabId: string, fileName: string, stampCount: number) => {
     if (stampCount > 0) {
       const ok = await confirmDialog({
-        title: '关闭标签页',
-        message: `“${fileName}” 中仍有 ${stampCount} 枚已放置印章，确定关闭此标签页吗？`,
-        confirmText: '关闭',
-        cancelText: '取消',
+        title: t('tab.closeConfirmTitle'),
+        message: t('tab.closeConfirmMessage', { fileName, count: stampCount }),
+        confirmText: t('common.close'),
+        cancelText: t('common.cancel'),
       })
       if (!ok) return
     }
@@ -68,7 +70,12 @@ export function TabBar({ onOpenNewPdf }: TabBarProps) {
       <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId
-          const count = Object.values(tab.pageStamps || {}).reduce((acc, list) => acc + list.length, 0)
+          // 活动标签直接读实时 store 状态（含骑缝章），避免未切标签时角标陈旧、关闭绕过确认
+          const sourcePageStamps = isActive ? pageStamps : tab.pageStamps || {}
+          const sourceCross = isActive ? crossPageStamps : tab.crossPageStamps || []
+          const count =
+            Object.values(sourcePageStamps).reduce((acc, list) => acc + list.length, 0) +
+            sourceCross.length
           return (
             <div
               key={tab.id}
@@ -93,7 +100,7 @@ export function TabBar({ onOpenNewPdf }: TabBarProps) {
                   void handleCloseTab(tab.id, tab.fileName, count)
                 }}
                 className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 opacity-60 group-hover:opacity-100"
-                title="关闭标签页"
+                title={t('tab.close')}
               >
                 <X size={11} />
               </button>
@@ -104,7 +111,7 @@ export function TabBar({ onOpenNewPdf }: TabBarProps) {
         <button
           onClick={() => void handleOpenAnother()}
           className="p-1 rounded hover:bg-gray-200 dark:hover:bg-gray-800 text-gray-500 shrink-0"
-          title="在新标签页打开 PDF"
+          title={t('tab.newTab')}
         >
           <Plus size={14} />
         </button>

@@ -9,7 +9,7 @@
  * - 选中时浮动工具条（透明度/旋转输入）在 PropertyBar 单独组件呈现
  */
 
-import { useState, useRef } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { Rnd } from 'react-rnd'
 import { RotateCw, X, Lock } from 'lucide-react'
@@ -17,6 +17,8 @@ import { useStampStore } from '../stores/useStampStore'
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { resolveSnap, type SnapLine } from '../utils/alignment'
+import { isStampPinProtected } from '../../../core/stampPin'
+import { toast } from './Toast'
 import type { StampConfig, PageStamp } from '@shared/index'
 
 interface StampOverlayProps {
@@ -51,6 +53,7 @@ export function StampOverlay({
   const toggleSelectPlacedStamp = useStampStore((s) => s.toggleSelectPlacedStamp)
   const selectedPlacedStampIds = useStampStore((s) => s.selectedPlacedStampIds)
   const pageStamps = useStampStore((s) => s.pageStamps)
+  const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
 
   const selected = selectedPlacedStampIds.includes(stamp.id)
   const isLocked = !!stamp.position.locked
@@ -59,6 +62,15 @@ export function StampOverlay({
   // 拖动旋转手柄时的临时角度，仅在 mouseup 时写入一次历史栈
   const [previewRotation, setPreviewRotation] = useState<number | null>(null)
   const latestDegRef = useRef<number>(stamp.position.rotation)
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null)
+  const rotateCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      rotateCleanupRef.current?.()
+      rotateCleanupRef.current = null
+    }
+  }, [])
 
   // 归一化坐标 → canvas CSS 像素坐标
   const x = stamp.position.x * canvasWidth
@@ -106,15 +118,24 @@ export function StampOverlay({
       setPreviewRotation(latestDegRef.current)
     }
 
-    const onMouseUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', onMouseUp)
+      if (rotateCleanupRef.current === cleanup) {
+        rotateCleanupRef.current = null
+      }
+    }
+
+    const onMouseUp = () => {
+      cleanup()
       setPreviewRotation(null)
       if (latestDegRef.current !== stamp.position.rotation) {
         commitPosition({ rotation: latestDegRef.current })
       }
     }
 
+    rotateCleanupRef.current?.()
+    rotateCleanupRef.current = cleanup
     window.addEventListener('mousemove', onMouseMove)
     window.addEventListener('mouseup', onMouseUp)
   }
@@ -123,6 +144,10 @@ export function StampOverlay({
     <Rnd
       position={{ x, y }}
       size={{ width, height }}
+      style={{
+        // 将正片叠底提升到 <Rnd> 外层，避免 react-draggable 的 transform 层叠上下文隔离 mix-blend-mode
+        mixBlendMode: isMultiply ? 'multiply' : 'normal',
+      }}
       minWidth={30}
       minHeight={30}
       bounds="parent"
@@ -137,6 +162,9 @@ export function StampOverlay({
         }
       }}
       onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+      onDragStart={(_e, d) => {
+        dragStartRef.current = { x: d.x, y: d.y }
+      }}
       onDrag={(_e, d) => {
         // 【FEAT-04】拖拽中实时计算吸附参考线
         const others = (pageStamps[pageIndex] || []).filter((s) => s.id !== stamp.id)
@@ -154,6 +182,13 @@ export function StampOverlay({
         onSnapLinesChange?.(result.lines)
       }}
       onDragStop={(_e, d) => {
+        onSnapLinesChange?.([])
+        const start = dragStartRef.current
+        dragStartRef.current = null
+        // 仅当真实发生拖拽位移时才吸附并提交，避免单击选中污染 Undo 栈或引发误跳动
+        if (!start || (Math.abs(d.x - start.x) < 0.5 && Math.abs(d.y - start.y) < 0.5)) {
+          return
+        }
         // 【FEAT-04】松手时应用吸附后的坐标
         const others = (pageStamps[pageIndex] || []).filter((s) => s.id !== stamp.id)
         const result = resolveSnap(
@@ -167,7 +202,6 @@ export function StampOverlay({
           canvasWidth,
           canvasHeight
         )
-        onSnapLinesChange?.([])
         commitPosition({ x: result.x / canvasWidth, y: result.y / canvasHeight })
       }}
       onResizeStop={(_e, _direction, ref, _delta, position) => {
@@ -186,6 +220,14 @@ export function StampOverlay({
         onClick={(e: ReactMouseEvent) => e.stopPropagation()}
         onDoubleClick={(e: ReactMouseEvent) => {
           e.stopPropagation()
+          if (isLocked) {
+            toast.warning('该印章已锁定，请先在属性栏解锁后再编辑')
+            return
+          }
+          if (isStampPinProtected(stampConfig) && !unlockedStampIds.includes(stampConfig.id)) {
+            toast.warning('该印章受 PIN 保护，请先在右侧印章库解锁后再编辑')
+            return
+          }
           if (stampConfig.dynamicSpec?.kind === 'text' && onEditTextStamp) {
             onEditTextStamp(stampConfig)
           }
@@ -201,8 +243,6 @@ export function StampOverlay({
               transform: `rotate(${displayRotation}deg)`,
               // BUG-11：使用印章自身透明度，默认 1
               opacity: stamp.position.opacity ?? 1,
-              // 【FEAT-25】正片叠底真实印泥融合（红章透黑字）
-              mixBlendMode: isMultiply ? 'multiply' : 'normal',
             }}
             draggable={false}
           />

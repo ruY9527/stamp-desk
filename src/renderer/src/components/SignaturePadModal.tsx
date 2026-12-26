@@ -38,20 +38,27 @@ export function SignaturePadModal({ onClose }: { onClose: () => void }) {
   }
 
   const drawStroke = (ctx: CanvasRenderingContext2D, stroke: Stroke) => {
-    if (stroke.points.length === 0) return
+    const pts = stroke.points
+    if (pts.length === 0) return
+    if (pts.length === 1) {
+      ctx.fillStyle = stroke.color
+      ctx.beginPath()
+      ctx.arc(pts[0].x, pts[0].y, Math.max(1, stroke.width / 2), 0, Math.PI * 2)
+      ctx.fill()
+      return
+    }
     ctx.strokeStyle = stroke.color
     ctx.lineWidth = stroke.width
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
     ctx.beginPath()
-    const pts = stroke.points
     ctx.moveTo(pts[0].x, pts[0].y)
     for (let i = 1; i < pts.length - 1; i++) {
       const mx = (pts[i].x + pts[i + 1].x) / 2
       const my = (pts[i].y + pts[i + 1].y) / 2
       ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my)
     }
-    if (pts.length > 1) ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y)
+    ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y)
     ctx.stroke()
   }
 

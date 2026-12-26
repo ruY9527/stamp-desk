@@ -11,10 +11,15 @@ export interface TabSummaryLike {
   dirty?: boolean
 }
 
-/** 根据文件路径查找已打开标签（忽略大小写，兼容 Windows 盘符） */
+/** 归一化路径用于标签比对（统一斜杠并忽略大小写，兼容 Windows 盘符） */
+function normalizeTabPath(filePath: string): string {
+  return filePath.trim().replace(/\\/g, '/').toLowerCase()
+}
+
+/** 根据文件路径查找已打开标签（忽略大小写与斜杠方向，兼容 Windows 盘符） */
 export function findTabByPath<T extends TabSummaryLike>(tabs: T[], filePath: string): T | undefined {
-  const target = filePath.trim().toLowerCase()
-  return tabs.find((t) => t.filePath && t.filePath.trim().toLowerCase() === target)
+  const target = normalizeTabPath(filePath)
+  return tabs.find((t) => t.filePath && normalizeTabPath(t.filePath) === target)
 }
 
 /** 计算关闭某标签后应激活的新标签 ID */
@@ -39,18 +44,33 @@ export function tabDisplayName(filePath: string | undefined, fallback = '未命�
   return parts[parts.length - 1] || fallback
 }
 
-/** 生成不重复的布局副本 ID（供跨文档粘贴时重生成 ID） */
-export function cloneStampForPaste<T extends { id: string; position: { pageIndex: number } }>(
+/** 生成不重复的布局副本 ID（供跨文档粘贴时重生成 ID，并同步更新 exact 页码规则） */
+export function cloneStampForPaste<
+  T extends {
+    id: string
+    position: { pageIndex: number; id?: string }
+    pageRule?: { type: string; pageIndex?: number }
+  }
+>(
   stamp: T,
   targetPageIndex: number,
   makeId: () => string
 ): T {
+  const newId = makeId()
+  const nextPosition = {
+    ...stamp.position,
+    pageIndex: targetPageIndex,
+    ...(stamp.position.id !== undefined ? { id: newId } : {}),
+  }
+  const nextRule = stamp.pageRule
+    ? stamp.pageRule.type === 'exact'
+      ? { ...stamp.pageRule, pageIndex: targetPageIndex }
+      : { ...stamp.pageRule }
+    : undefined
   return {
     ...stamp,
-    id: makeId(),
-    position: {
-      ...stamp.position,
-      pageIndex: targetPageIndex,
-    },
+    id: newId,
+    position: nextPosition,
+    ...(stamp.pageRule !== undefined ? { pageRule: nextRule } : {}),
   }
 }

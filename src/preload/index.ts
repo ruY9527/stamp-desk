@@ -35,6 +35,20 @@ import type {
   AuditQueryFilter,
 } from '../types'
 
+/** 外部打开 PDF 缓冲队列：preload 在 did-finish-load 之前已挂载，避免 React useEffect 注册前丢失冷启动事件 */
+const pendingExternalPdfs: string[] = []
+const externalPdfListeners = new Set<(filePath: string) => void>()
+
+ipcRenderer.on(IpcChannels.OPEN_EXTERNAL_PDF, (_event, filePath: string) => {
+  if (externalPdfListeners.size === 0) {
+    pendingExternalPdfs.push(filePath)
+    return
+  }
+  for (const listener of externalPdfListeners) {
+    listener(filePath)
+  }
+})
+
 /** 暴露给渲染进程的 API（类型与 ElectronAPI 严格对齐） */
 const electronAPI: ElectronAPI = {
   /** 获取拖拽文件的路径（Electron 33+ 替代 File.path） */
@@ -264,10 +278,15 @@ const electronAPI: ElectronAPI = {
   openExternalUrl: (url: string) =>
     ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_URL, url) as Promise<void>,
   onOpenExternalPdf: (callback: (filePath: string) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, filePath: string) => callback(filePath)
-    ipcRenderer.on(IpcChannels.OPEN_EXTERNAL_PDF, handler)
+    externalPdfListeners.add(callback)
+    if (pendingExternalPdfs.length > 0) {
+      const queued = pendingExternalPdfs.splice(0)
+      for (const fp of queued) {
+        callback(fp)
+      }
+    }
     return () => {
-      ipcRenderer.removeListener(IpcChannels.OPEN_EXTERNAL_PDF, handler)
+      externalPdfListeners.delete(callback)
     }
   },
 

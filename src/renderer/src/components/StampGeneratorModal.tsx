@@ -52,7 +52,11 @@ export function StampGeneratorModal({ onClose }: StampGeneratorModalProps) {
     if (!previewUrl) return
     const base64 = previewUrl.split(',')[1] || ''
     const suggested = SUGGESTED_MM[options.shape]
-    const name = `${options.subtitle || options.title || '电子章'}_${options.shape === 'square' ? '方章' : options.shape === 'ellipse' ? '椭圆章' : '圆章'}`
+    const baseName =
+      options.shape === 'square'
+        ? options.title.trim() || '法人章'
+        : options.subtitle.trim() || options.title.trim() || '电子章'
+    const name = `${baseName}_${options.shape === 'square' ? '方章' : options.shape === 'ellipse' ? '椭圆章' : '圆章'}`
     addStampConfig({
       id: generateId(),
       name,

@@ -40,17 +40,18 @@ const CANVAS_SIZE = 600
 const CENTER = CANVAS_SIZE / 2
 
 /**
- * 绘制沿圆弧排列的文字。
- * 中文逐字放置，按弧长计算每字角度：
- * - 上半圆（默认 bottomArc=false）：字底朝圆心，直立朝外
- * - 下半圆（bottomArc=true）：字顶朝圆心，正向可读不倒立
+ * 绘制沿圆弧或椭圆弧排列的文字。
+ * 中文逐字放置，按椭圆参数角与切线方向旋转：
+ * - 上半弧（默认 bottomArc=false）：字底朝中心，直立朝外
+ * - 下半弧（bottomArc=true）：字顶朝中心，正向可读不倒立
  */
 function drawArcText(
   ctx: CanvasRenderingContext2D,
   text: string,
   centerX: number,
   centerY: number,
-  radius: number,
+  radiusX: number,
+  radiusY: number,
   startAngle: number,
   endAngle: number,
   fontSize: number,
@@ -62,12 +63,18 @@ function drawArcText(
   ctx.font = `bold ${fontSize}px "Noto Serif CJK SC", "SimSun", serif`
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
-  const angleStep = (endAngle - startAngle) / Math.max(1, chars.length - 1)
+  const angleStep = chars.length > 1 ? (endAngle - startAngle) / (chars.length - 1) : 0
   chars.forEach((ch, i) => {
-    const angle = startAngle + angleStep * i
+    const angle = chars.length === 1 ? (startAngle + endAngle) / 2 : startAngle + angleStep * i
+    const x = centerX + Math.cos(angle) * radiusX
+    const y = centerY + Math.sin(angle) * radiusY
+    // 椭圆切线方向 (-rx*sin(t), ry*cos(t))，顺时针上弧切线为正方向，下弧反向以保持字正向可读
+    const tx = -radiusX * Math.sin(angle)
+    const ty = radiusY * Math.cos(angle)
+    const tangentAngle = Math.atan2(ty, tx)
     ctx.save()
-    ctx.translate(centerX + Math.cos(angle) * radius, centerY + Math.sin(angle) * radius)
-    ctx.rotate(bottomArc ? angle - Math.PI / 2 : angle + Math.PI / 2)
+    ctx.translate(x, y)
+    ctx.rotate(bottomArc ? tangentAngle + Math.PI : tangentAngle)
     ctx.fillText(ch, 0, 0)
     ctx.restore()
   })
@@ -118,18 +125,29 @@ export function generateStampDataUrl(options: StampDrawOptions): string {
       ctx.ellipse(CENTER, CENTER, rx - 18, ry - 18, 0, 0, Math.PI * 2)
       ctx.stroke()
     }
-    // 上方弧形公司名（从左下到右下，跨越顶部）
-    drawArcText(ctx, options.title, CENTER, CENTER, ry - 60, -Math.PI * 0.85, -Math.PI * 0.15, 42)
-    if (options.star) drawStar(ctx, CENTER, CENTER + 10, 55)
-    // 副标题（水平）
+    // 上方弧形公司名（按椭圆/圆各自 rx/ry 分布）
+    drawArcText(ctx, options.title, CENTER, CENTER, rx - 58, ry - 54, -Math.PI * 0.85, -Math.PI * 0.15, isCircle ? 42 : 36)
+    if (options.star) drawStar(ctx, CENTER, isCircle ? CENTER + 10 : CENTER, isCircle ? 55 : 44)
+    // 副标题（水平，椭圆章适度上移避免与底部防伪码重叠）
     if (options.subtitle) {
-      ctx.font = 'bold 40px "Noto Serif CJK SC", "SimSun", serif'
+      ctx.font = `bold ${isCircle ? 40 : 34}px "Noto Serif CJK SC", "SimSun", serif`
       ctx.textAlign = 'center'
-      ctx.fillText(options.subtitle, CENTER, CENTER + 110)
+      ctx.fillText(options.subtitle, CENTER, CENTER + (isCircle ? 110 : 78))
     }
     // 底部防伪编码沿下弧（bottomArc=true 保证正向可读不倒立）
     if (options.code) {
-      drawArcText(ctx, options.code, CENTER, CENTER, ry - 55, Math.PI * 0.78, Math.PI * 0.22, 26, true)
+      drawArcText(
+        ctx,
+        options.code,
+        CENTER,
+        CENTER,
+        rx - 52,
+        ry - 46,
+        Math.PI * 0.78,
+        Math.PI * 0.22,
+        isCircle ? 26 : 22,
+        true
+      )
     }
   } else {
     // 方形法人章：圆角方框 + 竖排姓名
@@ -153,11 +171,11 @@ export function generateStampDataUrl(options: StampDrawOptions): string {
     ctx.font = 'bold 150px "Noto Serif CJK SC", "SimSun", serif'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    // 田字格：右上→左上→右下→左下（传统印章读序）
+    // 传统竖排印章读序：右上 → 右下 → 左上 → 左下（如「张三之印」右列「张三」左列「之印」）
     const positions = [
       [CENTER + 100, CENTER - 100],
-      [CENTER - 100, CENTER - 100],
       [CENTER + 100, CENTER + 100],
+      [CENTER - 100, CENTER - 100],
       [CENTER - 100, CENTER + 100],
     ]
     layout.slice(0, 4).forEach((ch, i) => ctx.fillText(ch, positions[i][0], positions[i][1]))

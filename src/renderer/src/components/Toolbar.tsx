@@ -3,7 +3,7 @@
  * 提供PDF选择、缩放、页面导航、模板管理等功能
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
@@ -36,6 +36,7 @@ import { renderWatermarkTile } from '../utils/watermarkDraw'
 import { resolveStampImage, dynamicStampName } from '../utils/dynamicStampDraw'
 import { mergeAppendPdfs, openImagesAsPdf } from '../utils/pageOps'
 import { resolvePageRule } from '../../../core/pageRules'
+import { findLockedStampIds } from '../../../core/pinGuard'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 import { ExportOptionsModal } from './ExportOptionsModal'
@@ -207,6 +208,7 @@ export function Toolbar() {
   const { t, toggle: toggleLang } = useI18n()
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showThemeMenu, setShowThemeMenu] = useState(false)
+  const themeMenuRef = useRef<HTMLDivElement>(null)
   // 【FEAT-23】签章台账弹窗
   const [showAudit, setShowAudit] = useState(false)
   // 【FEAT-26】自由文字批注章弹窗
@@ -239,6 +241,25 @@ export function Toolbar() {
       setCheckingUpdate(false)
     }
   }
+
+  // 点击外部或按 Escape 自动关闭主题菜单
+  useEffect(() => {
+    if (!showThemeMenu) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setShowThemeMenu(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowThemeMenu(false)
+    }
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showThemeMenu])
 
   // 【FEAT-15】按 ? 键（Shift+/）打开快捷键速查；输入态不拦截
   useEffect(() => {
@@ -284,15 +305,22 @@ export function Toolbar() {
       for (const fp of filePaths) {
         try {
           const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(fp)
+          const fileName = fp.split(/[/\\]/).pop() || 'document.pdf'
           openDocumentTab(
             {
               filePath: fp,
-              fileName: fp.split(/[/\\]/).pop() || 'document.pdf',
+              fileName,
               pageCount,
               fileSize,
             },
             buffer
           )
+          void window.electronAPI.addRecentFile({
+            filePath: fp,
+            fileName,
+            pageCount,
+            fileSize,
+          })
         } catch (err) {
           console.error('读取PDF失败:', err)
           toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
@@ -307,8 +335,22 @@ export function Toolbar() {
    */
   const handleExport = () => {
     if (!pdfFile) return
+    const state = useStampStore.getState()
+    // 【FEAT-35】PIN 守卫：校验画布与骑缝章引用的全部印章是否已解锁
+    const referencedIds = [
+      ...Object.values(state.pageStamps).flat().map((s) => s.stampConfigId),
+      ...state.crossPageStamps.map((c) => c.stampConfigId),
+    ]
+    const lockedIds = findLockedStampIds(referencedIds, state.stampConfigs, state.unlockedStampIds)
+    if (lockedIds.length > 0) {
+      const names = lockedIds
+        .map((id) => state.stampConfigs.find((c) => c.id === id)?.name || id)
+        .join('、')
+      toast.warning(`以下受 PIN 保护的印章尚未解锁，请先在右侧印章库解锁后再导出：${names}`)
+      return
+    }
     const { stamps, crossPageStamps } = resolveStampsForExport()
-    const watermark = useStampStore.getState().watermark
+    const watermark = state.watermark
     if (stamps.length === 0 && crossPageStamps.length === 0 && !(watermark.enabled && watermark.text.trim())) {
       toast.warning('请先放置印章、添加骑缝章或配置水印')
       return
@@ -422,7 +464,7 @@ export function Toolbar() {
           onClick={handleSelectPdf}
           className="px-3 py-1.5 bg-blue-500 text-white text-sm rounded-md hover:bg-blue-600 transition-colors flex items-center gap-1"
         >
-          <FilePlus2 size={15} /> 打开PDF
+          <FilePlus2 size={15} /> {t('toolbar.openPdf')}
         </button>
         {/* 【FEAT-21】图片直接转 PDF */}
         <button
@@ -447,7 +489,7 @@ export function Toolbar() {
             onClick={handleExport}
             className="px-3 py-1.5 bg-green-500 text-white text-sm rounded-md hover:bg-green-600 transition-colors flex items-center gap-1"
           >
-            <FileDown size={15} /> 导出PDF
+            <FileDown size={15} /> {t('toolbar.exportPdf')}
           </button>
         )}
       </div>
@@ -534,7 +576,7 @@ export function Toolbar() {
       {/* 右侧: 主题 / 快捷键 / 模板 / 重置 */}
       <div className="flex items-center gap-2 ml-auto">
         {/* 【FEAT-15】主题三态切换 */}
-        <div className="relative">
+        <div className="relative" ref={themeMenuRef}>
           <button
             onClick={() => setShowThemeMenu((v) => !v)}
             className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
@@ -569,7 +611,7 @@ export function Toolbar() {
         <button
           onClick={() => setShowShortcuts(true)}
           className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
-          title="快捷键速查 (?)"
+          title={`${t('toolbar.shortcuts')} (?)`}
         >
           <Keyboard size={15} />
         </button>
@@ -585,7 +627,7 @@ export function Toolbar() {
         <button
           onClick={() => setShowAudit(true)}
           className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors"
-          title="签章台账（本地盖章记录）"
+          title={t('toolbar.audit')}
         >
           <History size={15} />
         </button>
@@ -593,7 +635,7 @@ export function Toolbar() {
         <button
           onClick={() => setShowVerify(true)}
           className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors text-emerald-600"
-          title="核验 PDF 数字签名与本机台账"
+          title={t('toolbar.verify')}
         >
           <ShieldCheck size={15} />
         </button>
@@ -610,7 +652,7 @@ export function Toolbar() {
           onClick={() => void handleCheckUpdate()}
           disabled={checkingUpdate}
           className="p-1.5 border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors disabled:opacity-50"
-          title="检查新版本更新"
+          title={t('toolbar.updates')}
         >
           <RefreshCw size={15} className={checkingUpdate ? 'animate-spin' : ''} />
         </button>
@@ -622,19 +664,19 @@ export function Toolbar() {
               className="px-2.5 py-1.5 text-sm border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
               title="插入自由文字批注章（双击可二次编辑）"
             >
-              <Type size={14} /> 文字批注
+              <Type size={14} /> {t('toolbar.textStamp')}
             </button>
             <button
               onClick={handleSaveTemplate}
               className="px-3 py-1.5 text-sm border rounded-md hover:bg-gray-50 dark:hover:bg-secondary transition-colors flex items-center gap-1"
             >
-              <Save size={14} /> 保存模板
+              <Save size={14} /> {t('toolbar.saveTemplate')}
             </button>
             <button
               onClick={handleReset}
               className="px-3 py-1.5 text-sm border border-red-300 text-red-600 rounded-md hover:bg-red-50 transition-colors flex items-center gap-1"
             >
-              <RotateCcw size={14} /> 重置
+              <RotateCcw size={14} /> {t('toolbar.reset')}
             </button>
           </>
         )}
@@ -707,7 +749,7 @@ export function Toolbar() {
             className="px-2 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1"
             title="用当前画布布局覆盖原模板（ID 与默认标记不变）"
           >
-            <Check size={12} /> 更新原模板
+            <Check size={12} /> {t('toolbar.updateTemplate')}
           </button>
           <button
             onClick={() => void handleSaveTemplateAsNew()}

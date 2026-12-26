@@ -306,31 +306,35 @@ function computeVersionBits(version: number): number {
 }
 
 function writeFormatInfo(grid: number[][], reserved: boolean[][], size: number, bits: number) {
+  // ISO/IEC 18004 Figure 25: Copy 1 around top-left finder
+  // bit 0..5 -> (0..5, 8); bit 6 -> (7, 8); bit 7 -> (8, 8); bit 8 -> (8, 7); bit 9..14 -> (8, 5..0)
   for (let i = 0; i <= 5; i++) {
     const v = (bits >>> i) & 1
-    grid[8][i] = v
-    reserved[8][i] = true
+    grid[i][8] = v
+    reserved[i][8] = true
   }
-  grid[8][7] = (bits >>> 6) & 1
+  grid[7][8] = (bits >>> 6) & 1
   grid[8][8] = (bits >>> 7) & 1
-  grid[7][8] = (bits >>> 8) & 1
-  reserved[8][7] = reserved[8][8] = reserved[7][8] = true
+  grid[8][7] = (bits >>> 8) & 1
+  reserved[7][8] = reserved[8][8] = reserved[8][7] = true
   for (let i = 9; i < 15; i++) {
     const v = (bits >>> i) & 1
-    grid[14 - i][8] = v
-    reserved[14 - i][8] = true
+    grid[8][14 - i] = v
+    reserved[8][14 - i] = true
   }
 
+  // Copy 2: bit 0..7 -> (8, size-1 .. size-8); bit 8..14 -> (size-7 .. size-1, 8)
   for (let i = 0; i < 8; i++) {
     const v = (bits >>> i) & 1
-    grid[size - 1 - i][8] = v
-    reserved[size - 1 - i][8] = true
+    grid[8][size - 1 - i] = v
+    reserved[8][size - 1 - i] = true
   }
   for (let i = 8; i < 15; i++) {
     const v = (bits >>> i) & 1
-    grid[8][size - 15 + i] = v
-    reserved[8][size - 15 + i] = true
+    grid[size - 15 + i][8] = v
+    reserved[size - 15 + i][8] = true
   }
+  // Dark module at (4*version + 9, 8) == (size - 8, 8)
   grid[size - 8][8] = 1
   reserved[size - 8][8] = true
 }
@@ -426,6 +430,17 @@ export function encodeQrMatrix(text: string, ecLevel: QrEcLevel = 'M'): boolean[
   drawFinder(baseGrid, reserved, 0, size - 7, size)
   drawFinder(baseGrid, reserved, size - 7, 0, size)
 
+  // Alignment patterns (drawn before timing patterns so row/col 6 centers in V7+ are not skipped)
+  const centers = ALIGNMENT_POSITIONS[version - 1]
+  for (const r of centers) {
+    for (const c of centers) {
+      const overlapsFinder =
+        (r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8)
+      if (overlapsFinder) continue
+      drawAlignment(baseGrid, reserved, r, c)
+    }
+  }
+
   // Timing patterns
   for (let i = 8; i < size - 8; i++) {
     if (!reserved[6][i]) {
@@ -435,15 +450,6 @@ export function encodeQrMatrix(text: string, ecLevel: QrEcLevel = 'M'): boolean[
     if (!reserved[i][6]) {
       baseGrid[i][6] = i % 2 === 0 ? 1 : 0
       reserved[i][6] = true
-    }
-  }
-
-  // Alignment patterns
-  const centers = ALIGNMENT_POSITIONS[version - 1]
-  for (const r of centers) {
-    for (const c of centers) {
-      if (reserved[r][c]) continue
-      drawAlignment(baseGrid, reserved, r, c)
     }
   }
 

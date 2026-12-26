@@ -26,12 +26,15 @@ import type { RecentFileItem, WorkspaceDraft } from '@shared/index'
  */
 export default function App() {
   const pdfFile = useStampStore((s) => s.pdfFile)
+  const tabs = useStampStore((s) => s.tabs)
+  const activeTabId = useStampStore((s) => s.activeTabId)
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const pageStamps = useStampStore((s) => s.pageStamps)
   const crossPageStamps = useStampStore((s) => s.crossPageStamps)
   const watermark = useStampStore((s) => s.watermark)
   // BUG-05：用 ref 区分「初始化尚未加载」与「用户确实删空了印章库」
   const stampsLoadedRef = useRef(false)
+  const draftInitRef = useRef(false)
   const [isDragging, setIsDragging] = useState(false)
   // 【FEAT-33】最近打开列表 & 未导出草稿恢复提示
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([])
@@ -42,28 +45,52 @@ export default function App() {
 
   // 初始化时加载模板列表和印章库
   useEffect(() => {
-    window.electronAPI.listTemplates().then((templates) => {
-      useStampStore.getState().setTemplates(templates)
-      const defaultTpl = templates.find((t) => t.isDefault)
-      if (defaultTpl) {
-        useStampStore.getState().setDefaultTemplateId(defaultTpl.id)
-      }
-    })
-    window.electronAPI.loadStamps().then((stamps) => {
-      // BUG-05：即使返回空数组也要标记已加载，且同步到 store
-      stampsLoadedRef.current = true
-      useStampStore.getState().setStampConfigs(stamps || [])
-      // 【FEAT-18】把动态日期章重绘为当天日期（主进程热文件夹复用该缓存图）
-      useStampStore.getState().refreshDynamicStampImages()
-    })
+    window.electronAPI
+      .listTemplates()
+      .then((templates) => {
+        useStampStore.getState().setTemplates(templates)
+        const defaultTpl = templates.find((t) => t.isDefault)
+        if (defaultTpl) {
+          useStampStore.getState().setDefaultTemplateId(defaultTpl.id)
+        }
+      })
+      .catch((err) => {
+        console.error('加载模板列表失败:', err)
+        toast.error('加载模板列表失败')
+      })
+    window.electronAPI
+      .loadStamps()
+      .then((stamps) => {
+        // BUG-05：即使返回空数组也要标记已加载，且同步到 store
+        stampsLoadedRef.current = true
+        useStampStore.getState().setStampConfigs(stamps || [])
+        // 【FEAT-18】把动态日期章重绘为当天日期（主进程热文件夹复用该缓存图）
+        useStampStore.getState().refreshDynamicStampImages()
+      })
+      .catch((err) => {
+        console.error('加载印章库失败:', err)
+        toast.error('加载本地印章库失败，为防止覆盖原数据，本次修改暂不自动写入磁盘')
+      })
     // 【FEAT-33】加载最近打开列表与上次未导出草稿
-    window.electronAPI.listRecentFiles().then((list) => setRecentFiles(list || []))
-    window.electronAPI.getTraySetting().then((prefs) => {
-      if (prefs?.locale) setAppLocale(prefs.locale, false)
-    })
-    window.electronAPI.loadDraft().then((draft) => {
-      if (draft) setPendingDraft(draft)
-    })
+    window.electronAPI
+      .listRecentFiles()
+      .then((list) => setRecentFiles(list || []))
+      .catch(() => {})
+    window.electronAPI
+      .getTraySetting()
+      .then((prefs) => {
+        if (prefs?.locale) setAppLocale(prefs.locale, false)
+      })
+      .catch(() => {})
+    window.electronAPI
+      .loadDraft()
+      .then((draft) => {
+        if (draft) setPendingDraft(draft)
+        draftInitRef.current = true
+      })
+      .catch(() => {
+        draftInitRef.current = true
+      })
     // 【FEAT-33】监听系统文件关联 / 命令行打开的 PDF
     const unsubOpen = window.electronAPI.onOpenExternalPdf((filePath) => {
       void openPdfFile(filePath)
@@ -71,23 +98,21 @@ export default function App() {
     return unsubOpen
   }, [])
 
-  // 【FEAT-33】未导出布局变更防抖 2 秒自动保存草稿（防误关/崩溃）
+  // 【FEAT-33/43】未导出布局变更防抖 2 秒自动保存多标签草稿；全部清空时主动删除旧草稿
   useEffect(() => {
-    if (!pdfFile || pdfFile.filePath.startsWith('virtual:')) return
-    const totalPlaced = Object.values(pageStamps).reduce((acc, l) => acc + l.length, 0)
-    if (totalPlaced === 0 && crossPageStamps.length === 0 && !watermark.enabled) return
+    if (!draftInitRef.current) return
     const timer = setTimeout(() => {
-      const storeTabs = useStampStore.getState().tabs
-      const draftTabs = storeTabs
+      const state = useStampStore.getState()
+      const allTabs = state.tabs
         .filter((t) => t.pdfFile && !t.pdfFile.filePath.startsWith('virtual:'))
         .map((t) =>
-          t.id === useStampStore.getState().activeTabId
+          t.id === state.activeTabId && state.pdfFile
             ? {
-                pdfFilePath: pdfFile.filePath,
-                pdfFileName: pdfFile.fileName,
-                pageStamps,
-                crossPageStamps,
-                watermark,
+                pdfFilePath: state.pdfFile.filePath,
+                pdfFileName: state.pdfFile.fileName,
+                pageStamps: state.pageStamps,
+                crossPageStamps: state.crossPageStamps,
+                watermark: state.watermark,
               }
             : {
                 pdfFilePath: t.pdfFile!.filePath,
@@ -97,19 +122,43 @@ export default function App() {
                 watermark: t.watermark,
               }
         )
+
+      const hasTabWork = (t: {
+        pageStamps: typeof pageStamps
+        crossPageStamps: typeof crossPageStamps
+        watermark: typeof watermark
+      }) => {
+        const count = Object.values(t.pageStamps || {}).reduce((acc, l) => acc + l.length, 0)
+        return count > 0 || (t.crossPageStamps?.length || 0) > 0 || Boolean(t.watermark?.enabled)
+      }
+
+      const dirtyTabs = allTabs.filter(hasTabWork)
+      if (dirtyTabs.length === 0) {
+        // 仅在用户已有打开文档并清空所有布局时清掉磁盘草稿（空启动态有 pendingDraft 不误清）
+        if (state.pdfFile || state.tabs.length > 0) {
+          void window.electronAPI.clearDraft()
+        }
+        return
+      }
+
+      const activeTabDraft =
+        state.pdfFile && !state.pdfFile.filePath.startsWith('virtual:')
+          ? dirtyTabs.find((t) => t.pdfFilePath === state.pdfFile!.filePath) || dirtyTabs[0]
+          : dirtyTabs[0]
+
       void window.electronAPI.saveDraft({
-        pdfFilePath: pdfFile.filePath,
-        pdfFileName: pdfFile.fileName,
-        pageStamps,
-        crossPageStamps,
-        watermark,
-        tabs: draftTabs.length > 0 ? draftTabs : undefined,
-        activeFilePath: pdfFile.filePath,
+        pdfFilePath: activeTabDraft.pdfFilePath,
+        pdfFileName: activeTabDraft.pdfFileName,
+        pageStamps: activeTabDraft.pageStamps,
+        crossPageStamps: activeTabDraft.crossPageStamps,
+        watermark: activeTabDraft.watermark,
+        tabs: allTabs,
+        activeFilePath: activeTabDraft.pdfFilePath,
         savedAt: Date.now(),
       })
     }, 2000)
     return () => clearTimeout(timer)
-  }, [pdfFile, pageStamps, crossPageStamps, watermark])
+  }, [pdfFile, tabs, activeTabId, pageStamps, crossPageStamps, watermark])
 
   // 印章库变化时自动保存：仅在初始化加载完成后写入，避免空库被旧值覆盖
   useEffect(() => {
@@ -118,8 +167,8 @@ export default function App() {
     }
   }, [stampConfigs])
 
-  /** BUG-12：统一的 PDF 打开逻辑，使用主进程返回的真实 fileSize；同步记录最近打开 */
-  const openPdfFile = async (filePath: string, fileName?: string) => {
+  /** BUG-12：统一的 PDF 打开逻辑，返回是否成功；使用主进程返回的真实 fileSize；同步记录最近打开 */
+  const openPdfFile = async (filePath: string, fileName?: string): Promise<boolean> => {
     try {
       const { buffer, pageCount, fileSize } = await window.electronAPI.readPdf(filePath)
       const resolvedName = fileName || filePath.split(/[/\\]/).pop() || 'document.pdf'
@@ -139,13 +188,15 @@ export default function App() {
         fileSize,
       })
       setRecentFiles(updated)
+      return true
     } catch (err) {
       console.error('读取PDF失败:', err)
       toast.error('读取PDF失败：' + (err instanceof Error ? err.message : '未知错误'))
+      return false
     }
   }
 
-  /** 【FEAT-33/43】一键恢复上次未导出的工作区草稿（支持多标签页恢复） */
+  /** 【FEAT-33/43】一键恢复上次未导出的工作区草稿（仅对成功打开的标签写回印章，防止串台） */
   const handleRestoreDraft = async () => {
     if (!pendingDraft) return
     const draft = pendingDraft
@@ -153,17 +204,18 @@ export default function App() {
     if (draft.tabs && draft.tabs.length > 0) {
       let restored = 0
       for (const tabDraft of draft.tabs) {
-        try {
-          await openPdfFile(tabDraft.pdfFilePath, tabDraft.pdfFileName)
-          useStampStore.setState({
-            pageStamps: tabDraft.pageStamps || {},
-            crossPageStamps: tabDraft.crossPageStamps || [],
-            watermark: tabDraft.watermark || useStampStore.getState().watermark,
-          })
-          restored++
-        } catch {
-          // 单个历史文件被移动或删除时跳过，不阻塞其余标签恢复
-        }
+        const opened = await openPdfFile(tabDraft.pdfFilePath, tabDraft.pdfFileName)
+        if (!opened) continue
+        useStampStore.setState({
+          pageStamps: tabDraft.pageStamps || {},
+          crossPageStamps: tabDraft.crossPageStamps || [],
+          watermark: tabDraft.watermark || useStampStore.getState().watermark,
+        })
+        restored++
+      }
+      if (restored === 0) {
+        toast.error('草稿中的 PDF 文件均无法打开，恢复失败')
+        return
       }
       if (draft.activeFilePath) {
         const target = useStampStore
@@ -174,7 +226,11 @@ export default function App() {
       toast.success(`已恢复 ${restored} 个草稿标签页`)
       return
     }
-    await openPdfFile(draft.pdfFilePath, draft.pdfFileName)
+    const opened = await openPdfFile(draft.pdfFilePath, draft.pdfFileName)
+    if (!opened) {
+      toast.error(`草稿文件不可用：${draft.pdfFileName}`)
+      return
+    }
     useStampStore.setState({
       pageStamps: draft.pageStamps || {},
       crossPageStamps: draft.crossPageStamps || [],
@@ -183,19 +239,21 @@ export default function App() {
     toast.success(`已恢复草稿：${draft.pdfFileName}`)
   }
 
-  /** BUG-12：拖拽替换已打开的 PDF —— 处理函数提升到主容器
+  /** BUG-12：拖拽打开 PDF（支持多选 PDF 逐一新建标签页）
    *  【FEAT-21】拖入的全部是图片时，确认排版模式后自动转 PDF 载入
    */
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault()
     setIsDragging(false)
     const files = Array.from(e.dataTransfer.files)
-    const pdfFileEntry = files.find((f) => f.name.toLowerCase().endsWith('.pdf'))
-    if (pdfFileEntry) {
-      // Electron 33+ 需要使用 webUtils 获取文件路径
-      const filePath = window.electronAPI.getPathForFile(pdfFileEntry)
-      if (filePath) {
-        await openPdfFile(filePath, pdfFileEntry.name)
+    const pdfEntries = files.filter((f) => f.name.toLowerCase().endsWith('.pdf'))
+    if (pdfEntries.length > 0) {
+      for (const entry of pdfEntries) {
+        // Electron 33+ 需要使用 webUtils 获取文件路径
+        const filePath = window.electronAPI.getPathForFile(entry)
+        if (filePath) {
+          await openPdfFile(filePath, entry.name)
+        }
       }
       return
     }
@@ -244,7 +302,7 @@ export default function App() {
       <Toolbar />
 
       {/* 【FEAT-37/38】多标签页与跨文档布局复制栏 */}
-      <TabBar onOpenNewPdf={openPdfFile} />
+      <TabBar onOpenNewPdf={async (fp, fn) => { await openPdfFile(fp, fn) }} />
 
       {/* 【FEAT-33】未导出草稿自动恢复提示横幅 */}
       {pendingDraft && !pdfFile && (
@@ -337,7 +395,7 @@ function EmptyState({
   recentFiles,
   onClearRecent,
 }: {
-  onOpen: (filePath: string, fileName?: string) => Promise<void>
+  onOpen: (filePath: string, fileName?: string) => Promise<unknown>
   recentFiles: RecentFileItem[]
   onClearRecent: () => Promise<void>
 }) {

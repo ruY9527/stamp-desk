@@ -11,6 +11,7 @@ import * as pdfjsLib from 'pdfjs-dist'
 import { ChevronLeft, ChevronRight, ArrowUp, ArrowDown, RotateCw, Trash2, Scissors, CheckSquare } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { runPageOps } from '../utils/pageOps'
+import { generateId } from '../utils/file'
 import { buildSplitChunks } from '../../../core/pdfSplit'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
@@ -25,6 +26,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 function ThumbnailItem({
   pdfDoc,
   pageNumber,
+  isLast,
   active,
   stampCount,
   canDelete,
@@ -36,6 +38,7 @@ function ThumbnailItem({
 }: {
   pdfDoc: pdfjsLib.PDFDocumentProxy
   pageNumber: number
+  isLast: boolean
   active: boolean
   stampCount: number
   /** 【FEAT-20】是否允许删除（仅剩 1 页时禁用） */
@@ -142,7 +145,7 @@ function ThumbnailItem({
         </button>
         <button
           onClick={() => onMove(1)}
-          disabled={busy}
+          disabled={busy || isLast}
           title="下移一页"
           className="w-5 h-5 bg-white/95 dark:bg-card text-gray-600 dark:text-muted-foreground rounded shadow flex items-center justify-center disabled:opacity-30 hover:text-blue-600"
         >
@@ -176,6 +179,7 @@ export function PageThumbnails() {
   const pageStamps = useStampStore((s) => s.pageStamps)
   const pdfFile = useStampStore((s) => s.pdfFile)
   const pdfModified = useStampStore((s) => s.pdfModified)
+  const pdfPassword = useStampStore((s) => s.pdfPassword)
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
   const [collapsed, setCollapsed] = useState(false)
   // 【FEAT-20】页面操作进行中标记（避免连点导致并发重建）
@@ -183,6 +187,21 @@ export function PageThumbnails() {
   // 【FEAT-30】缩略图多选提取 / 拆分模式
   const [selectMode, setSelectMode] = useState(false)
   const [selectedPages, setSelectedPages] = useState<number[]>([])
+
+  // 切换文档时重置多选状态，防止跨文档残留越界页码
+  useEffect(() => {
+    setSelectMode(false)
+    setSelectedPages([])
+  }, [pdfFile?.filePath])
+
+  // 页数缩减时自动过滤越界索引
+  useEffect(() => {
+    const count = pdfFile?.pageCount ?? 0
+    setSelectedPages((prev) => {
+      const next = prev.filter((p) => p >= 0 && p < count)
+      return next.length === prev.length ? prev : next
+    })
+  }, [pdfFile?.pageCount])
 
   const toggleSelectPage = (idx: number) => {
     setSelectedPages((prev) =>
@@ -201,16 +220,20 @@ export function PageThumbnails() {
       )
       if (openInWorkspace) {
         const copy = new Uint8Array(res.bytes).buffer
-        useStampStore.getState().setPdfBuffer(copy)
-        useStampStore.getState().setPdfFile({
-          filePath: pdfFile.filePath,
-          fileName: `${pdfFile.fileName.replace(/\.pdf$/i, '')}_提取${res.pageCount}页.pdf`,
-          pageCount: res.pageCount,
-          fileSize: res.bytes.byteLength,
-        })
+        const extractedName = `${pdfFile.fileName.replace(/\.pdf$/i, '')}_提取${res.pageCount}页.pdf`
+        useStampStore.getState().openDocumentTab(
+          {
+            filePath: `virtual:extract:${generateId()}/${extractedName}`,
+            fileName: extractedName,
+            pageCount: res.pageCount,
+            fileSize: res.bytes.byteLength,
+          },
+          copy,
+          { pdfModified: true }
+        )
         setSelectMode(false)
         setSelectedPages([])
-        toast.success(`已提取 ${res.pageCount} 页到当前工作区，可直接盖章`)
+        toast.success(`已提取 ${res.pageCount} 页到新标签页，可直接盖章`)
       } else {
         const defaultName = `${pdfFile.fileName.replace(/\.pdf$/i, '')}_提取${res.pageCount}页.pdf`
         const saved = await window.electronAPI.saveFile(res.bytes, defaultName)
@@ -250,18 +273,26 @@ export function PageThumbnails() {
     if (!pdfBuffer) return
     let cancelled = false
     setPdfDoc(null)
-    const loadingTask = pdfjsLib.getDocument({ data: pdfBuffer.slice(0) })
+    const loadingTask = pdfjsLib.getDocument({
+      data: pdfBuffer.slice(0),
+      password: pdfPassword || undefined,
+    })
     loadingTask.promise
       .then((doc) => {
         if (!cancelled) setPdfDoc(doc)
         else void doc.destroy()
       })
-      .catch((err) => console.error('缩略图加载PDF失败:', err))
+      .catch((err) => {
+        const e = err as { name?: string }
+        if (e?.name !== 'PasswordException') {
+          console.error('缩略图加载PDF失败:', err)
+        }
+      })
     return () => {
       cancelled = true
       loadingTask.destroy()
     }
-  }, [pdfBuffer])
+  }, [pdfBuffer, pdfPassword])
 
   /** 【FEAT-20】统一执行页面操作：主进程重建 → store 迁移印章 */
   const execOps = async (ops: PdfPageOp[]): Promise<void> => {
@@ -401,6 +432,7 @@ export function PageThumbnails() {
               <ThumbnailItem
                 pdfDoc={pdfDoc}
                 pageNumber={i + 1}
+                isLast={i === pdfFile.pageCount - 1}
                 active={selectMode ? selectedPages.includes(i) : i === currentPage}
                 stampCount={(pageStamps[i] || []).length}
                 canDelete={pdfFile.pageCount > 1}

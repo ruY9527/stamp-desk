@@ -131,13 +131,11 @@ export function translate(
   key: string,
   params?: Record<string, string | number>
 ): string {
-  let template = MESSAGES[locale]?.[key] ?? MESSAGES[DEFAULT_LOCALE]?.[key] ?? key
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      template = template.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v))
-    }
-  }
-  return template
+  const template = MESSAGES[locale]?.[key] ?? MESSAGES[DEFAULT_LOCALE]?.[key] ?? key
+  if (!params) return template
+  return template.replace(/\{([^{}]+)\}/g, (match, k: string) =>
+    Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : match
+  )
 }
 
 /** 切换语言（zh-CN <-> en-US） */

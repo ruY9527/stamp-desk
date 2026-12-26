@@ -31,10 +31,12 @@ function baseNameOf(p: string): string {
   return parts[parts.length - 1] || p
 }
 
-/** 取路径所在目录（保留原分隔符） */
+/** 取路径所在目录（保留原分隔符，兼容 POSIX 根目录 /file.pdf） */
 function dirNameOf(p: string): string {
   const m = p.match(/^(.*)[\\/][^\\/]*$/)
-  return m ? m[1] : ''
+  if (!m) return ''
+  if (m[1] === '' && p.startsWith('/')) return '/'
+  return m[1]
 }
 
 /** 拆分文件名与扩展名 */

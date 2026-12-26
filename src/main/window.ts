@@ -15,6 +15,12 @@ const RENDERER_URL =
 
 /** 主窗口实例 */
 let mainWindow: BrowserWindow | null = null
+/** 窗口创建钩子：用于每次建窗（含托盘/macOS activate 重建）统一绑定关闭拦截与外部文件分发 */
+let onWindowCreatedHook: ((win: BrowserWindow) => void) | null = null
+
+export function setOnWindowCreated(hook: ((win: BrowserWindow) => void) | null): void {
+  onWindowCreatedHook = hook
+}
 
 /** 获取当前主窗口 */
 export function getMainWindow(): BrowserWindow | null {
@@ -57,6 +63,8 @@ export function createWindow(options?: { show?: boolean }): BrowserWindow {
   mainWindow.on('closed', () => {
     mainWindow = null
   })
+
+  onWindowCreatedHook?.(mainWindow)
 
   return mainWindow
 }

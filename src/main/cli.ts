@@ -104,6 +104,8 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
   const { inputPath, outputPath, template, stampConfigs, indexOffset, flatten, dpi, certPath, certPassword } = params
   const meta = await pdfService.getPdfMeta(inputPath)
   const fileName = path.basename(inputPath)
+  // 写入输出前预先计算源文件哈希，防止 inputPath === outputPath 原地覆写导致台账源哈希失真
+  const sourceSha = await hashFile(inputPath)
   const usedIds = new Set<string>([
     ...(template.stamps || []).map((s) => s.stampConfigId),
     ...(template.crossPageStamps || []).map((c) => c.stampConfigId),
@@ -113,8 +115,6 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
   const dynamicConfigs = stampConfigs.filter((c) => usedIds.has(c.id) && !!c.dynamicSpec)
   let dynamicOverride: Record<string, { base64: string; width: number; height: number }> | undefined
   if (dynamicConfigs.length > 0) {
-    const hasQr = dynamicConfigs.some((c) => c.dynamicSpec?.kind === 'qr')
-    const sourceSha = hasQr ? await hashFile(inputPath) : undefined
     dynamicOverride = await renderDynamicStampsHeadless(
       dynamicConfigs.map((c) => ({ id: c.id, spec: c.dynamicSpec! })),
       {
@@ -133,6 +133,7 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
     meta.pageCount,
     dynamicOverride
   )
+  const stampNameSet = new Set(stampNames)
 
   if (template.keywordRules && template.keywordRules.length > 0) {
     const rawBytes = await fs.promises.readFile(inputPath)
@@ -149,6 +150,7 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
     for (const hit of kwHits) {
       const cfg = byId.get(hit.stampConfigId)
       if (!cfg) continue
+      stampNameSet.add(cfg.name)
       stamps.push({
         imageBase64: dynamicOverride?.[cfg.id]?.base64 || cfg.imageBase64,
         position: hit.position,
@@ -179,9 +181,10 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
   await appendAuditRecordFromFile({
     source: 'cli',
     sourceFilePath: inputPath,
+    sourceSha256: sourceSha,
     outputPath,
     pageCount: meta.pageCount,
-    stampNames,
+    stampNames: Array.from(stampNameSet),
     templateName: template.name,
     flattened: flatten,
     signed,
@@ -223,7 +226,12 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
 
   const templateRef = parsed.template!
   const certPath = parsed.cert ? path.resolve(parsed.cert) : undefined
-  const certPassword = parsed.passwordEnv ? process.env[parsed.passwordEnv] || '' : ''
+  if (parsed.passwordEnv && process.env[parsed.passwordEnv] === undefined) {
+    const msg = `Environment variable not set for --password-env: ${parsed.passwordEnv}`
+    writeOutput(parsed.json, { ok: false, error: msg }, `Error: ${msg}`, true)
+    return 1
+  }
+  const certPassword = parsed.passwordEnv ? process.env[parsed.passwordEnv] ?? '' : ''
   const serialBase = parsed.serialStart ?? 0
 
   if (certPath && !fs.existsSync(certPath)) {
@@ -296,12 +304,15 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
     let succeeded = 0
     let failed = 0
 
+    const validTemplateIds = new Set(templates.map((t) => t.id))
     for (let i = 0; i < pdfFiles.length; i++) {
       const fileName = pdfFiles[i]
       const inFile = path.join(inputDir, fileName)
       const outFile = path.join(outputDir, fileName)
       const matchedTplId =
-        routingRules.length > 0 ? matchTemplateByFileName(fileName, routingRules, defaultTemplate.id) : defaultTemplate.id
+        routingRules.length > 0
+          ? matchTemplateByFileName(fileName, routingRules, defaultTemplate.id, validTemplateIds).templateId
+          : defaultTemplate.id
       const tpl = templates.find((t) => t.id === matchedTplId) || defaultTemplate
       try {
         const res = await processSingleFile({

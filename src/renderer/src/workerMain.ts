@@ -161,15 +161,20 @@ async function handleJob(job: HeadlessJob): Promise<unknown> {
 
 const bridge = window.headlessBridge
 if (bridge) {
+  let workerQueue: Promise<void> = Promise.resolve()
   bridge.onJob((job) => {
-    void handleJob(job)
-      .then((data) => bridge.sendResult({ id: job.id, ok: true, data }))
-      .catch((err) =>
-        bridge.sendResult({
-          id: job.id,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        })
+    workerQueue = workerQueue
+      .catch(() => {})
+      .then(() =>
+        handleJob(job)
+          .then((data) => bridge.sendResult({ id: job.id, ok: true, data }))
+          .catch((err) =>
+            bridge.sendResult({
+              id: job.id,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          )
       )
   })
   bridge.notifyReady()

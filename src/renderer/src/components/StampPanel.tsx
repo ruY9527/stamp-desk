@@ -6,7 +6,7 @@
 import { useEffect, useState } from 'react'
 import { Pencil, Scissors, Download, Upload, Sparkles, Search, X, CalendarDays, PenLine, Star, Lock, Unlock } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
-import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType } from '../utils/file'
+import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType, ensurePdfCompatibleImage } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
@@ -21,8 +21,8 @@ import { dynamicStampBadge } from '../../../core/dynamicStamp'
 import { isStampPinProtected } from '../../../core/stampPin'
 import type { StampConfig, CrossPageStampConfig } from '@shared/index'
 
-/** 【FEAT-07】预设分类筛选标签 */
-const CATEGORY_FILTERS = ['全部', '公章', '财务', '签名', '未分类']
+/** 【FEAT-07】预设分类筛选标签（含文字批注章与防伪二维码章默认分类） */
+const CATEGORY_FILTERS = ['全部', '公章', '财务', '签名', '文字', '防伪', '未分类']
 
 /** 【FEAT-07】按名称关键词自动推断分类 */
 function categoryForName(name: string): string {
@@ -34,7 +34,7 @@ function categoryForName(name: string): string {
 
 /** 【FEAT-07】点击分类标签时循环切换到下一个分类 */
 function nextCategory(current: string | undefined): string {
-  const order = ['公章', '财务', '签名', '未分类']
+  const order = ['公章', '财务', '签名', '文字', '防伪', '未分类']
   const idx = order.indexOf(current || '未分类')
   return order[(idx + 1) % order.length]
 }
@@ -65,6 +65,7 @@ export function StampPanel() {
   const addCrossPageStamp = useStampStore((s) => s.addCrossPageStamp)
   const removeCrossPageStamp = useStampStore((s) => s.removeCrossPageStamp)
   const updateCrossPageStamp = useStampStore((s) => s.updateCrossPageStamp)
+  const pushHistory = useStampStore((s) => s.pushHistory)
   const pdfFile = useStampStore((s) => s.pdfFile)
   const placeStamp = useStampStore((s) => s.placeStamp)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
@@ -96,29 +97,26 @@ export function StampPanel() {
     }
   }, [viewingTemplateId, templates])
 
-  /** 添加印章(从文件选择)：BUG-07 按真实 MIME 类型记录并解码 */
+  /** 添加印章(从文件选择)：BUG-07 按真实 MIME 解码，非 PNG/JPG 自动转 PNG 确保主进程导出兼容 */
   const handleAddStamp = async () => {
     const filePath = await window.electronAPI.selectStamp()
     if (!filePath) return
 
     try {
-      // 读取文件并转换为base64，保留原始图片不压缩
       const buffer = await window.electronAPI.readFile(filePath)
-      const base64 = arrayBufferToBase64(buffer)
-      const mimeType = detectImageMimeType(base64)
-
-      // 获取图片实际尺寸（用真实 MIME 解码 bmp/webp）
-      const { width, height } = await getImageSize(base64, mimeType)
+      const rawBase64 = arrayBufferToBase64(buffer)
+      const detectedMime = detectImageMimeType(rawBase64)
+      const normalized = await ensurePdfCompatibleImage(rawBase64, detectedMime)
 
       const name = filePath.split(/[/\\]/).pop() || '印章'
       const config: StampConfig = {
         id: generateId(),
         name,
-        imageBase64: base64,
+        imageBase64: normalized.base64,
         imagePath: filePath,
-        mimeType,
-        defaultWidth: width,
-        defaultHeight: height,
+        mimeType: normalized.mimeType,
+        defaultWidth: normalized.width,
+        defaultHeight: normalized.height,
         // 【FEAT-07/02】按名称关键词自动推断分类
         category: categoryForName(name),
         createdAt: Date.now(),
@@ -317,19 +315,30 @@ export function StampPanel() {
     setActiveTab('crosspage')
   }
 
-  /** BUG-01 / FEAT-01：更新骑缝章参数（夹取到 0-1，页码夹取到合法范围） */
+  /** BUG-01 / FEAT-01：更新骑缝章参数（夹取到 0-1，页码夹取到合法范围，滑块拖动可不重复压栈） */
   const handleUpdateCrossPage = (
     id: string,
-    patch: Partial<CrossPageStampConfig>
+    patch: Partial<CrossPageStampConfig>,
+    recordHistory = true
   ) => {
     const maxPage = pdfFile ? pdfFile.pageCount - 1 : 0
     const normalized: Partial<CrossPageStampConfig> = { ...patch }
-    if (patch.heightPercent != null) normalized.heightPercent = clamp(patch.heightPercent, 0.05, 1)
-    if (patch.topPercent != null) normalized.topPercent = clamp(patch.topPercent, 0, 1)
-    if (patch.opacity != null) normalized.opacity = clamp(patch.opacity, 0.1, 1)
-    if (patch.startPage != null) normalized.startPage = Math.round(clamp(patch.startPage, 0, maxPage))
-    if (patch.endPage != null) normalized.endPage = Math.round(clamp(patch.endPage, 0, maxPage))
-    updateCrossPageStamp(id, normalized)
+    if (patch.heightPercent != null && Number.isFinite(patch.heightPercent)) {
+      normalized.heightPercent = clamp(patch.heightPercent, 0.05, 1)
+    }
+    if (patch.topPercent != null && Number.isFinite(patch.topPercent)) {
+      normalized.topPercent = clamp(patch.topPercent, 0, 1)
+    }
+    if (patch.opacity != null && Number.isFinite(patch.opacity)) {
+      normalized.opacity = clamp(patch.opacity, 0.1, 1)
+    }
+    if (patch.startPage != null && Number.isFinite(patch.startPage)) {
+      normalized.startPage = Math.round(clamp(patch.startPage, 0, maxPage))
+    }
+    if (patch.endPage != null && Number.isFinite(patch.endPage)) {
+      normalized.endPage = Math.round(clamp(patch.endPage, 0, maxPage))
+    }
+    updateCrossPageStamp(id, normalized, recordHistory)
   }
 
   return (
@@ -510,6 +519,11 @@ export function StampPanel() {
                     <button
                       onClick={(e) => {
                         e.stopPropagation()
+                        if (isLocked) {
+                          setPinModal({ mode: 'unlock', stamp: config })
+                          toast.warning('该印章受 PIN 保护，请先解锁后再修改分类')
+                          return
+                        }
                         updateStampConfig(config.id, { category: nextCategory(config.category) })
                       }}
                       className="absolute bottom-1 left-1 text-[10px] px-1 py-0.5 rounded bg-gray-100 text-gray-500 hover:bg-blue-100"
@@ -534,24 +548,73 @@ export function StampPanel() {
                       >
                         {pinProtected && isUnlocked ? <Unlock size={11} /> : <Lock size={11} />}
                       </button>
-                      <button onClick={(e) => { e.stopPropagation(); handleStartRenameStamp(config) }} className="w-5 h-5 bg-white text-blue-500 rounded-full text-xs flex items-center justify-center shadow" title="重命名">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (isLocked) {
+                            setPinModal({ mode: 'unlock', stamp: config })
+                            toast.warning('该印章受 PIN 保护，请先解锁后再重命名')
+                            return
+                          }
+                          handleStartRenameStamp(config)
+                        }}
+                        className="w-5 h-5 bg-white text-blue-500 rounded-full text-xs flex items-center justify-center shadow"
+                        title="重命名"
+                      >
                         <Pencil size={11} />
-                      </button>
-                      <button onClick={(e) => { e.stopPropagation(); handleCutoutExisting(config) }} className="w-5 h-5 bg-white text-emerald-500 rounded-full text-xs flex items-center justify-center shadow" title="抠图去底">
-                        <Scissors size={11} />
                       </button>
                       <button
                         onClick={(e) => {
                           e.stopPropagation()
-                          const referencingTemplates = templates.filter((tpl) =>
-                            tpl.stamps.some((s) => s.stampConfigId === config.id) ||
-                            (tpl.crossPageStamps || []).some((c) => c.stampConfigId === config.id)
+                          if (isLocked) {
+                            setPinModal({ mode: 'unlock', stamp: config })
+                            toast.warning('该印章受 PIN 保护，请先解锁后再抠图')
+                            return
+                          }
+                          handleCutoutExisting(config)
+                        }}
+                        className="w-5 h-5 bg-white text-emerald-500 rounded-full text-xs flex items-center justify-center shadow"
+                        title="抠图去底"
+                      >
+                        <Scissors size={11} />
+                      </button>
+                      <button
+                        onClick={async (e) => {
+                          e.stopPropagation()
+                          if (isLocked) {
+                            setPinModal({ mode: 'unlock', stamp: config })
+                            toast.warning('该印章受 PIN 保护，请先解锁后再删除')
+                            return
+                          }
+                          const referencingTemplates = templates.filter(
+                            (tpl) =>
+                              tpl.stamps.some((s) => s.stampConfigId === config.id) ||
+                              (tpl.crossPageStamps || []).some((c) => c.stampConfigId === config.id) ||
+                              (tpl.keywordRules || []).some((k) => k.stampConfigId === config.id)
                           )
                           if (referencingTemplates.length > 0) {
                             const names = referencingTemplates.map((t) => `"${t.name}"`).join('、')
                             toast.warning(`无法删除，该印章被以下模板引用：${names}；请先删除相关模板`)
                             return
                           }
+                          const curState = useStampStore.getState()
+                          const usedInWorkspace =
+                            Object.values(curState.pageStamps).flat().some((s) => s.stampConfigId === config.id) ||
+                            curState.crossPageStamps.some((c) => c.stampConfigId === config.id) ||
+                            curState.tabs.some(
+                              (t) =>
+                                Object.values(t.pageStamps).flat().some((s) => s.stampConfigId === config.id) ||
+                                t.crossPageStamps.some((c) => c.stampConfigId === config.id)
+                            )
+                          const ok = await confirmDialog({
+                            title: '删除印章',
+                            message: usedInWorkspace
+                              ? `印章「${config.name}」当前已放置在打开的文档中，删除将一并移除已放置的实例。确定删除吗？`
+                              : `确定永久删除印章「${config.name}」吗？`,
+                            confirmText: '删除',
+                            danger: true,
+                          })
+                          if (!ok) return
                           removeStampConfig(config.id)
                           toast.info('印章已删除')
                         }}
@@ -834,8 +897,10 @@ export function StampPanel() {
                       max={1}
                       step={0.01}
                       value={cps.heightPercent}
+                      onMouseDown={pushHistory}
+                      onTouchStart={pushHistory}
                       onChange={(e) =>
-                        handleUpdateCrossPage(cps.id, { heightPercent: Number(e.target.value) })
+                        handleUpdateCrossPage(cps.id, { heightPercent: Number(e.target.value) }, false)
                       }
                       className="w-full"
                     />
@@ -853,8 +918,10 @@ export function StampPanel() {
                       max={1}
                       step={0.01}
                       value={cps.topPercent}
+                      onMouseDown={pushHistory}
+                      onTouchStart={pushHistory}
                       onChange={(e) =>
-                        handleUpdateCrossPage(cps.id, { topPercent: Number(e.target.value) })
+                        handleUpdateCrossPage(cps.id, { topPercent: Number(e.target.value) }, false)
                       }
                       className="w-full"
                     />
@@ -872,8 +939,10 @@ export function StampPanel() {
                       max={1}
                       step={0.05}
                       value={cps.opacity ?? 1}
+                      onMouseDown={pushHistory}
+                      onTouchStart={pushHistory}
                       onChange={(e) =>
-                        handleUpdateCrossPage(cps.id, { opacity: Number(e.target.value) })
+                        handleUpdateCrossPage(cps.id, { opacity: Number(e.target.value) }, false)
                       }
                       className="w-full"
                     />
@@ -909,9 +978,12 @@ export function StampPanel() {
                         min={1}
                         max={maxPage + 1}
                         value={(cps.startPage ?? 0) + 1}
-                        onChange={(e) =>
-                          handleUpdateCrossPage(cps.id, { startPage: Math.max(0, Number(e.target.value) - 1) })
-                        }
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v) && v >= 1) {
+                            handleUpdateCrossPage(cps.id, { startPage: Math.max(0, v - 1) })
+                          }
+                        }}
                         className="w-14 border border-gray-200 dark:border-border rounded px-1 py-0.5 text-xs bg-transparent"
                         title="起始页（从 1 开始）"
                       />
@@ -921,9 +993,12 @@ export function StampPanel() {
                         min={1}
                         max={maxPage + 1}
                         value={(cps.endPage ?? maxPage) + 1}
-                        onChange={(e) =>
-                          handleUpdateCrossPage(cps.id, { endPage: Math.max(0, Number(e.target.value) - 1) })
-                        }
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          if (Number.isFinite(v) && v >= 1) {
+                            handleUpdateCrossPage(cps.id, { endPage: Math.max(0, v - 1) })
+                          }
+                        }}
                         className="w-14 border border-gray-200 dark:border-border rounded px-1 py-0.5 text-xs bg-transparent"
                         title="结束页（从 1 开始）"
                       />
@@ -979,16 +1054,4 @@ export function StampPanel() {
       )}
     </div>
   )
-}
-
-/**
- * 获取图片原始尺寸（BUG-07：按真实 MIME 解码，兼容 bmp/webp/gif）
- */
-function getImageSize(base64: string, mimeType?: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve) => {
-    const img = new Image()
-    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight })
-    img.onerror = () => resolve({ width: 200, height: 200 })
-    img.src = toImageDataUrl(base64, mimeType)
-  })
 }

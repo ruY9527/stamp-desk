@@ -22,6 +22,15 @@ const MAX_RECORDS = 5000
 /** 归档后保留的最新条数 */
 const KEEP_AFTER_ARCHIVE = 2500
 
+/** 模块级串行写队列，防止并发滚动归档丢记录/重复归档 */
+let auditWriteQueue: Promise<unknown> = Promise.resolve()
+
+function enqueueAuditWrite<T>(task: () => Promise<T>): Promise<T> {
+  const next = auditWriteQueue.catch(() => {}).then(task)
+  auditWriteQueue = next
+  return next
+}
+
 /** 台账文件路径 */
 export function getLedgerPath(): string {
   return path.join(app.getPath('userData'), 'audit-ledger.jsonl')
@@ -46,10 +55,10 @@ export async function hashFile(filePath: string): Promise<string | undefined> {
   }
 }
 
-/** 读取全部台账记录（解析失败的坏行会被跳过） */
-async function readAll(): Promise<AuditRecord[]> {
+/** 解析单个 JSONL 文件中的有效台账记录 */
+async function readJsonlFile(filePath: string): Promise<AuditRecord[]> {
   try {
-    const content = await fs.readFile(getLedgerPath(), 'utf-8')
+    const content = await fs.readFile(filePath, 'utf-8')
     const out: AuditRecord[] = []
     for (const line of content.split(/\r?\n/)) {
       const trimmed = line.trim()
@@ -67,34 +76,50 @@ async function readAll(): Promise<AuditRecord[]> {
   }
 }
 
-/**
- * 滚动归档：记录数超过阈值时，把较早的记录按「年-月」写入归档文件，
- * 台账主文件只保留最新 KEEP_AFTER_ARCHIVE 条。
- */
-async function rollIfNeeded(): Promise<void> {
-  let records: AuditRecord[]
+/** 读取主台账与全部历史归档文件（按 id 去重） */
+async function readAll(includeArchives = false): Promise<AuditRecord[]> {
+  const ledgerPath = getLedgerPath()
+  const records = await readJsonlFile(ledgerPath)
+  if (!includeArchives) return records
+
+  const seen = new Set(records.map((r) => r.id))
   try {
-    const content = await fs.readFile(getLedgerPath(), 'utf-8')
-    if (!content) return
-    const lines = content.split(/\r?\n/).filter((l) => l.trim())
-    if (lines.length <= MAX_RECORDS) return
-    records = []
-    for (const line of lines) {
-      try {
-        const parsed = JSON.parse(line)
-        if (isValidAuditRecord(parsed)) records.push(parsed)
-      } catch {
-        // 忽略坏行
+    const dir = path.dirname(ledgerPath)
+    const files = await fs.readdir(dir)
+    const archives = files
+      .filter((f) => /^audit-archive-\d{4}-\d{2}\.jsonl$/.test(f))
+      .sort()
+      .reverse()
+    for (const file of archives) {
+      const archived = await readJsonlFile(path.join(dir, file))
+      for (const rec of archived) {
+        if (!seen.has(rec.id)) {
+          seen.add(rec.id)
+          records.push(rec)
+        }
       }
     }
   } catch {
-    return
+    // 忽略归档目录读取失败
   }
+  return records
+}
+
+/**
+ * 滚动归档：有效记录数超过阈值时，把较早的记录按「年-月」写入归档文件，
+ * 台账主文件用临时文件原子替换只保留最新 KEEP_AFTER_ARCHIVE 条。
+ * 必须在 auditWriteQueue 串行锁内调用。
+ */
+async function rollIfNeeded(): Promise<void> {
+  const ledgerPath = getLedgerPath()
+  const records = await readJsonlFile(ledgerPath)
+  if (records.length <= MAX_RECORDS) return
 
   // 按时间升序，切分出需要归档的旧记录
   const sorted = [...records].sort((a, b) => a.timestamp - b.timestamp)
-  const archivePart = sorted.slice(0, sorted.length - KEEP_AFTER_ARCHIVE)
-  const keepPart = sorted.slice(sorted.length - KEEP_AFTER_ARCHIVE)
+  const cutIndex = Math.max(0, sorted.length - KEEP_AFTER_ARCHIVE)
+  const archivePart = sorted.slice(0, cutIndex)
+  const keepPart = sorted.slice(cutIndex)
 
   const groups = new Map<string, AuditRecord[]>()
   for (const r of archivePart) {
@@ -105,52 +130,53 @@ async function rollIfNeeded(): Promise<void> {
     groups.set(key, list)
   }
 
-  const dir = path.dirname(getLedgerPath())
+  const dir = path.dirname(ledgerPath)
   for (const [key, list] of groups) {
     const archivePath = path.join(dir, `audit-archive-${key}.jsonl`)
     const payload = list.map((r) => JSON.stringify(r)).join('\n') + '\n'
     await fs.appendFile(archivePath, payload, 'utf-8')
   }
 
-  await fs.writeFile(
-    getLedgerPath(),
-    keepPart.map((r) => JSON.stringify(r)).join('\n') + (keepPart.length > 0 ? '\n' : ''),
-    'utf-8'
-  )
+  const tmpPath = `${ledgerPath}.${process.pid}.${Date.now()}.tmp`
+  const keepPayload = keepPart.map((r) => JSON.stringify(r)).join('\n') + (keepPart.length > 0 ? '\n' : '')
+  await fs.writeFile(tmpPath, keepPayload, 'utf-8')
+  await fs.rename(tmpPath, ledgerPath)
 }
 
 /**
- * 追加一条台账记录（自动补 id 与时间戳）。
+ * 追加一条台账记录（自动补 id 与时间戳，在模块级串行队列中安全写盘与归档）。
  * @returns 是否写入成功
  */
 export async function appendAuditRecord(input: AuditRecordInput): Promise<boolean> {
-  try {
-    const ts = typeof input.timestamp === 'number' ? input.timestamp : Date.now()
-    // 【FEAT-32】落盘前补算输出文件 SHA-256，支持后续直接拖入已盖章 PDF 溯源核验
-    let outputSha256 = input.outputSha256
-    if (!outputSha256 && input.status === 'success' && input.outputPath) {
-      outputSha256 = await hashFile(input.outputPath)
+  return enqueueAuditWrite(async () => {
+    try {
+      const ts = typeof input.timestamp === 'number' && Number.isFinite(input.timestamp) ? input.timestamp : Date.now()
+      // 【FEAT-32】落盘前补算输出文件 SHA-256，支持后续直接拖入已盖章 PDF 溯源核验
+      let outputSha256 = input.outputSha256
+      if (!outputSha256 && input.status === 'success' && input.outputPath) {
+        outputSha256 = await hashFile(input.outputPath)
+      }
+      const record: AuditRecord = {
+        ...input,
+        outputSha256,
+        id: input.id || makeId(ts),
+        timestamp: ts,
+        stampNames: Array.from(new Set((input.stampNames || []).filter(Boolean))),
+      }
+      const dir = path.dirname(getLedgerPath())
+      await fs.mkdir(dir, { recursive: true })
+      await fs.appendFile(getLedgerPath(), JSON.stringify(record) + '\n', 'utf-8')
+      await rollIfNeeded()
+      return true
+    } catch {
+      return false
     }
-    const record: AuditRecord = {
-      ...input,
-      outputSha256,
-      id: input.id || makeId(ts),
-      timestamp: ts,
-      stampNames: Array.from(new Set((input.stampNames || []).filter(Boolean))),
-    }
-    const dir = path.dirname(getLedgerPath())
-    await fs.mkdir(dir, { recursive: true })
-    await fs.appendFile(getLedgerPath(), JSON.stringify(record) + '\n', 'utf-8')
-    await rollIfNeeded()
-    return true
-  } catch {
-    return false
-  }
+  })
 }
 
 /**
- * 便捷入口：对源文件做 SHA-256 后写入台账。
- * 单文件 / 批量 / 热文件夹三条链路共用。
+ * 便捷入口：对源文件做 SHA-256 后写入台账（允许传入预计算的 sourceSha256 避免文件移动/覆写后哈希丢失）。
+ * 单文件 / 批量 / 热文件夹 / CLI 四条链路共用。
  */
 export async function appendAuditRecordFromFile(
   params: Omit<
@@ -158,9 +184,10 @@ export async function appendAuditRecordFromFile(
     'id' | 'timestamp' | 'sourceSha256' | 'sourceFileName' | 'sourceFilePath'
   > & {
     sourceFilePath: string
+    sourceSha256?: string
   }
 ): Promise<void> {
-  const sha = await hashFile(params.sourceFilePath)
+  const sha = params.sourceSha256 ?? (await hashFile(params.sourceFilePath))
   await appendAuditRecord({
     ...params,
     timestamp: Date.now(),
@@ -169,27 +196,32 @@ export async function appendAuditRecordFromFile(
   })
 }
 
-/** 按条件查询台账（默认最多返回最新 2000 条） */
+/** 按条件查询台账（有关键字或时间范围筛选时同步检索归档文件，默认最多返回最新 2000 条） */
 export async function queryAuditRecords(filter: AuditQueryFilter = {}): Promise<AuditRecord[]> {
-  const all = await readAll()
+  const includeArchives = Boolean(filter.keyword || filter.from != null || filter.to != null)
+  const all = await readAll(includeArchives)
   return filterAuditRecords(all, { limit: 2000, ...filter })
 }
 
-/** 清空台账（保留文件本身，避免句柄失效） */
+/** 清空台账（串行队列内清空主台账，保留文件本身避免句柄失效） */
 export async function clearAuditRecords(): Promise<boolean> {
-  try {
-    await fs.writeFile(getLedgerPath(), '', 'utf-8')
-    return true
-  } catch {
-    return false
-  }
+  return enqueueAuditWrite(async () => {
+    try {
+      const ledgerPath = getLedgerPath()
+      await fs.mkdir(path.dirname(ledgerPath), { recursive: true })
+      await fs.writeFile(ledgerPath, '', 'utf-8')
+      return true
+    } catch {
+      return false
+    }
+  })
 }
 
-/** 【FEAT-32】按 SHA-256 精确查找本地签章台账（匹配 outputSha256 或 sourceSha256） */
+/** 【FEAT-32】按 SHA-256 精确查找本地签章台账（覆盖主台账及全部历史归档文件） */
 export async function findAuditBySha256(sha256: string): Promise<AuditRecord[]> {
   if (!sha256) return []
   const target = sha256.toLowerCase()
-  const all = await readAll()
+  const all = await readAll(true)
   return all
     .filter(
       (r) =>

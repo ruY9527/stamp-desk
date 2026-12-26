@@ -16,7 +16,9 @@ export function parsePageSelection(expr: string, totalPages: number): number[] {
     .filter(Boolean)
 
   const parseToken = (tok: string): number | null => {
+    if (!tok) return null
     if (tok === 'last' || tok === 'end' || tok === '末页') return totalPages
+    if (!/^\d+$/.test(tok)) return null
     const n = Number(tok)
     if (!Number.isFinite(n)) return null
     return Math.round(n)
@@ -24,12 +26,16 @@ export function parsePageSelection(expr: string, totalPages: number): number[] {
 
   for (const part of parts) {
     if (part.includes('-')) {
-      const [aRaw, bRaw] = part.split('-')
-      const a = parseToken(aRaw)
-      const b = parseToken(bRaw)
+      const segs = part.split('-')
+      if (segs.length !== 2) continue
+      const a = parseToken(segs[0])
+      const b = parseToken(segs[1])
       if (a == null || b == null) continue
-      const start = Math.max(1, Math.min(totalPages, Math.min(a, b)))
-      const end = Math.max(1, Math.min(totalPages, Math.max(a, b)))
+      const lo = Math.min(a, b)
+      const hi = Math.max(a, b)
+      if (hi < 1 || lo > totalPages) continue
+      const start = Math.max(1, lo)
+      const end = Math.min(totalPages, hi)
       for (let p = start; p <= end; p++) picked.add(p - 1)
     } else {
       const n = parseToken(part)

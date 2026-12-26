@@ -65,6 +65,48 @@ export function TextStampModal({ onClose, editingConfig, onPlace }: TextStampMod
       dynamicSpec: spec,
       renderedAt: Date.now(),
     })
+
+    // 同步调整画布上已放置的该文字批注章宽高比，避免编辑行数/字数后拉伸变形
+    const aspect = preview.height / Math.max(1, preview.width)
+    const state = useStampStore.getState()
+    const adjustRecord = (
+      ps: Record<number, import('@shared/index').PageStamp[]>,
+      pageAspect: number
+    ) => {
+      let changed = false
+      const next: Record<number, import('@shared/index').PageStamp[]> = {}
+      for (const [k, list] of Object.entries(ps)) {
+        next[Number(k)] = list.map((s) => {
+          if (s.stampConfigId !== editingConfig.id) return s
+          changed = true
+          const newHeight = Math.max(0.01, Math.min(1, s.position.width * pageAspect * aspect))
+          const newY = Math.min(Math.max(0, 1 - newHeight), s.position.y)
+          return {
+            ...s,
+            position: {
+              ...s.position,
+              height: newHeight,
+              y: newY,
+            },
+          }
+        })
+      }
+      return changed ? next : ps
+    }
+
+    const curPageAspect =
+      state.currentPageSizePt.widthPt / Math.max(1, state.currentPageSizePt.heightPt)
+    const nextPageStamps = adjustRecord(state.pageStamps, curPageAspect)
+    const nextTabs = state.tabs.map((t) => {
+      const tabPageAspect =
+        t.currentPageSizePt.widthPt / Math.max(1, t.currentPageSizePt.heightPt)
+      return {
+        ...t,
+        pageStamps: adjustRecord(t.pageStamps, tabPageAspect),
+      }
+    })
+    useStampStore.setState({ pageStamps: nextPageStamps, tabs: nextTabs })
+
     toast.success('文字批注章已更新')
     onClose()
   }

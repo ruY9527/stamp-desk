@@ -50,6 +50,7 @@ export function PropertyBar() {
   const duplicateSelectedToPages = useStampStore((s) => s.duplicateSelectedToPages)
   const copySelectedStamp = useStampStore((s) => s.copySelectedStamp)
   const pasteStamp = useStampStore((s) => s.pasteStamp)
+  const clipboard = useStampStore((s) => s.clipboard)
   const undo = useStampStore((s) => s.undo)
   const redo = useStampStore((s) => s.redo)
   const canUndo = useStampStore((s) => s.past.length > 0)
@@ -71,9 +72,9 @@ export function PropertyBar() {
     ? normalizedSizeToMm(pos.width, pos.height, currentPageSizePt.widthPt, currentPageSizePt.heightPt)
     : { widthMm: 0, heightMm: 0 }
 
-  /** 修改 mm 宽高：换算回归一化比例写入 store */
+  /** 修改 mm 宽高：校验有效正数并换算回归一化比例写入 store */
   const setSizeMm = (widthMm: number, heightMm: number) => {
-    if (!widthMm || !heightMm) return
+    if (!Number.isFinite(widthMm) || !Number.isFinite(heightMm) || widthMm <= 0 || heightMm <= 0) return
     const norm = mmSizeToNormalized(
       Math.max(1, widthMm),
       Math.max(1, heightMm),
@@ -120,6 +121,7 @@ export function PropertyBar() {
         </button>
         <button
           onClick={pasteStamp}
+          disabled={!clipboard}
           title="粘贴 (Ctrl+V)"
           className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
         >
@@ -199,12 +201,13 @@ export function PropertyBar() {
           {/* 【FEAT-02】物理尺寸预设 */}
           <select
             value=""
+            disabled={!!pos.locked}
             onChange={(e) => {
               const [w, h] = e.target.value.split('x').map(Number)
               if (w && h) applyPreset(w, h)
             }}
             title="物理尺寸预设"
-            className="border border-gray-200 rounded px-1.5 py-1 text-xs"
+            className="border border-gray-200 rounded px-1.5 py-1 text-xs disabled:opacity-40"
           >
             <option value="">尺寸预设</option>
             {STAMP_SIZE_PRESETS.map((p) => (
@@ -221,9 +224,13 @@ export function PropertyBar() {
               type="number"
               min={1}
               step={1}
+              disabled={!!pos.locked}
               value={Math.round(sizeMm.widthMm)}
-              onChange={(e) => setSizeMm(Number(e.target.value), sizeMm.heightMm)}
-              className="w-14 border border-gray-200 rounded px-1 py-0.5"
+              onChange={(e) => {
+                const v = Number(e.target.value)
+                if (Number.isFinite(v) && v > 0) setSizeMm(v, sizeMm.heightMm)
+              }}
+              className="w-14 border border-gray-200 rounded px-1 py-0.5 disabled:opacity-40"
             />
             mm
           </label>
@@ -233,9 +240,13 @@ export function PropertyBar() {
               type="number"
               min={1}
               step={1}
+              disabled={!!pos.locked}
               value={Math.round(sizeMm.heightMm)}
-              onChange={(e) => setSizeMm(sizeMm.widthMm, Number(e.target.value))}
-              className="w-14 border border-gray-200 rounded px-1 py-0.5"
+              onChange={(e) => {
+                const v = Number(e.target.value)
+                if (Number.isFinite(v) && v > 0) setSizeMm(sizeMm.widthMm, v)
+              }}
+              className="w-14 border border-gray-200 rounded px-1 py-0.5 disabled:opacity-40"
             />
             mm
           </label>
@@ -248,11 +259,12 @@ export function PropertyBar() {
               min={0.1}
               max={1}
               step={0.05}
+              disabled={!!pos.locked}
               value={pos.opacity ?? 1}
-              onMouseDown={pushHistory}
-              onTouchStart={pushHistory}
+              onMouseDown={pos.locked ? undefined : pushHistory}
+              onTouchStart={pos.locked ? undefined : pushHistory}
               onChange={(e) => updateSelectedStamp({ opacity: Number(e.target.value) }, false)}
-              className="w-20"
+              className="w-20 disabled:opacity-40"
             />
             <span>{Math.round((pos.opacity ?? 1) * 100)}%</span>
           </label>
@@ -261,8 +273,9 @@ export function PropertyBar() {
             {[1, 0.85, 0.7].map((val) => (
               <button
                 key={val}
+                disabled={!!pos.locked}
                 onClick={() => updateSelectedStamp({ opacity: val })}
-                className={`px-1 py-0.5 rounded border text-[10px] ${
+                className={`px-1 py-0.5 rounded border text-[10px] disabled:opacity-40 ${
                   Math.abs((pos.opacity ?? 1) - val) < 0.01
                     ? 'border-blue-500 bg-blue-50 text-blue-600'
                     : 'border-gray-200 text-gray-500 hover:bg-gray-50'
@@ -279,46 +292,58 @@ export function PropertyBar() {
             旋转
             <input
               type="number"
-              min={0}
-              max={359}
+              min={-360}
+              max={360}
               step={1}
-              value={Math.round(pos.rotation)}
-              onChange={(e) => updateSelectedStamp({ rotation: Number(e.target.value) % 360 })}
-              className="w-14 border border-gray-200 rounded px-1 py-0.5"
+              disabled={!!pos.locked}
+              value={((Math.round(pos.rotation) % 360) + 360) % 360}
+              onChange={(e) => {
+                const raw = Number(e.target.value)
+                if (!Number.isFinite(raw)) return
+                const normalized = ((Math.round(raw) % 360) + 360) % 360
+                updateSelectedStamp({ rotation: normalized })
+              }}
+              className="w-14 border border-gray-200 rounded px-1 py-0.5 disabled:opacity-40"
             />
             °
           </label>
           {/* 【FEAT-45】旋转角度快捷预设 */}
           <div className="flex items-center gap-0.5">
-            {[0, 345, 15].map((deg) => (
-              <button
-                key={deg}
-                onClick={() => updateSelectedStamp({ rotation: deg })}
-                className={`px-1 py-0.5 rounded border text-[10px] ${
-                  Math.round(pos.rotation) % 360 === deg
-                    ? 'border-blue-500 bg-blue-50 text-blue-600'
-                    : 'border-gray-200 text-gray-500 hover:bg-gray-50'
-                }`}
-                title={`旋转 ${deg === 345 ? '-15' : deg}°`}
-              >
-                {deg === 345 ? '-15°' : `${deg}°`}
-              </button>
-            ))}
+            {[0, 345, 15].map((deg) => {
+              const normRot = ((Math.round(pos.rotation) % 360) + 360) % 360
+              return (
+                <button
+                  key={deg}
+                  disabled={!!pos.locked}
+                  onClick={() => updateSelectedStamp({ rotation: deg })}
+                  className={`px-1 py-0.5 rounded border text-[10px] disabled:opacity-40 ${
+                    normRot === deg
+                      ? 'border-blue-500 bg-blue-50 text-blue-600'
+                      : 'border-gray-200 text-gray-500 hover:bg-gray-50'
+                  }`}
+                  title={`旋转 ${deg === 345 ? '-15' : deg}°`}
+                >
+                  {deg === 345 ? '-15°' : `${deg}°`}
+                </button>
+              )
+            })}
           </div>
 
           {/* 居中 */}
           <div className="flex items-center gap-1 border-l border-gray-200 pl-3">
             <button
+              disabled={!!pos.locked}
               onClick={() => centerSelectedStamp('h')}
               title="水平居中"
-              className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"
+              className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
             >
               <AlignCenter size={15} />
             </button>
             <button
+              disabled={!!pos.locked}
               onClick={() => centerSelectedStamp('v')}
               title="垂直居中"
-              className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100"
+              className="w-7 h-7 flex items-center justify-center rounded hover:bg-gray-100 disabled:opacity-30"
             >
               <AlignCenterVertical size={15} />
             </button>
@@ -327,13 +352,14 @@ export function PropertyBar() {
           {/* 【FEAT-25】正片叠底（真实印泥透字） + 锁定/解锁 */}
           <div className="flex items-center gap-1.5 border-l border-gray-200 dark:border-border pl-3">
             <button
+              disabled={!!pos.locked}
               onClick={() =>
                 updateSelectedStamp({
                   blendMode: pos.blendMode === 'multiply' ? 'normal' : 'multiply',
                 })
               }
               title="正片叠底：红章压在黑字上时清晰透出底字，还原纸质盖章质感"
-              className={`px-2 py-1 rounded border text-xs flex items-center gap-1 transition-colors ${
+              className={`px-2 py-1 rounded border text-xs flex items-center gap-1 transition-colors disabled:opacity-40 ${
                 pos.blendMode === 'multiply'
                   ? 'bg-red-50 border-red-300 text-red-700 dark:bg-red-950/40 dark:border-red-700 dark:text-red-300'
                   : 'border-gray-200 dark:border-border text-gray-600 dark:text-muted-foreground hover:bg-gray-100 dark:hover:bg-secondary'

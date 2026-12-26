@@ -45,11 +45,18 @@ import {
 } from '../../core/batchOutput'
 import { getMainWindow } from '../window'
 
+function pathKey(p: string): string {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved
+}
+
 /**
- * 【BUG-06】批量输出路径兜底：若目标路径与源路径相同则追加时间戳，防止覆盖源文件
+ * 【BUG-06】批量输出路径兜底：若目标路径与源路径相同则追加时间戳，防止覆盖源文件（兼容 Windows/macOS 大小写不敏感）
  */
 function ensureNonSourceOutputPath(outputPath: string, sourcePath: string): string {
-  if (path.resolve(outputPath) === path.resolve(sourcePath)) {
+  if (pathKey(outputPath) === pathKey(sourcePath)) {
     const dir = path.dirname(outputPath)
     const ext = path.extname(outputPath) || '.pdf'
     const base = path.basename(outputPath, ext)
@@ -175,10 +182,10 @@ export function registerIpcHandlers(): void {
       // 兼容旧调用：既收 { tasks: [] } 也收直接数组
       const isLegacyArray = Array.isArray(payload)
       const rawTasks: BatchTaskParams[] = isLegacyArray ? payload : payload?.tasks || []
-      const outputOptions = isLegacyArray ? undefined : payload.outputOptions
-      const concurrency = isLegacyArray ? undefined : payload.concurrency
+      const outputOptions = isLegacyArray ? undefined : payload?.outputOptions
+      const concurrency = isLegacyArray ? undefined : payload?.concurrency
       // 【FEAT-17】安全导出选项（仅内存传递，证书密码不落盘）
-      const security = isLegacyArray ? undefined : payload.security
+      const security = isLegacyArray ? undefined : payload?.security
 
       const tasks: pdfService.BatchParamsEnhanced[] = rawTasks.map((task, index) => ({
         taskId: task.taskId,
@@ -419,7 +426,7 @@ export function registerIpcHandlers(): void {
 
   /** 【FEAT-10 兼容】旧版停止：停用并释放全部规则 */
   ipcMain.handle(IpcChannels.STOP_WATCH, async () => {
-    watchService.stopWatch()
+    await watchService.stopWatch()
     refreshTrayMenu()
   })
 

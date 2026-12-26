@@ -5,7 +5,7 @@
  * 1) PDF 内嵌 PKCS#7 数字签名（签名人、颁发者、有效期、签名时间、ByteRange 摘要完整性）；
  * 2) 文件 SHA-256 与本机签章台账比对（确认是否本机签发、是否被篡改）。
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ShieldCheck,
   ShieldAlert,
@@ -27,20 +27,32 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
   const [busy, setBusy] = useState(false)
   const [report, setReport] = useState<PdfVerifyReport | null>(null)
   const [dragging, setDragging] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const runVerify = async (filePath: string) => {
+    if (busy) return
     setBusy(true)
     try {
       const res = await window.electronAPI.verifyPdfSignature(filePath)
-      setReport(res)
+      if (mountedRef.current) setReport(res)
     } catch (err) {
-      toast.error('核验失败：' + (err instanceof Error ? err.message : '未知错误'))
+      if (mountedRef.current) {
+        toast.error('核验失败：' + (err instanceof Error ? err.message : '未知错误'))
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   const handleSelect = async () => {
+    if (busy) return
     const paths = await window.electronAPI.selectPdf()
     if (paths && paths.length > 0) {
       await runVerify(paths[0])
@@ -51,6 +63,7 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
     e.preventDefault()
     e.stopPropagation()
     setDragging(false)
+    if (busy) return
     const file = Array.from(e.dataTransfer.files).find((f) =>
       f.name.toLowerCase().endsWith('.pdf')
     )
@@ -73,15 +86,34 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+      onClick={onClose}
+      onDragOver={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+      onDragLeave={(e) => {
+        e.stopPropagation()
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+    >
       <div
         className="bg-white dark:bg-card dark:text-foreground rounded-xl shadow-2xl w-[660px] max-w-[95vw] max-h-[90vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         onDragOver={(e) => {
           e.preventDefault()
+          e.stopPropagation()
           setDragging(true)
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(e) => {
+          e.stopPropagation()
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return
+          setDragging(false)
+        }}
         onDrop={(e) => void handleDrop(e)}
       >
         <div className="h-11 px-4 flex items-center justify-between border-b border-gray-200 dark:border-border shrink-0">
@@ -210,7 +242,13 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
                         <div className="flex items-center justify-between">
                           <span className="font-medium">
                             {new Date(rec.timestamp).toLocaleString()} ·{' '}
-                            {rec.source === 'single' ? '单文件' : rec.source === 'batch' ? '批量' : '热文件夹'}
+                            {rec.source === 'single'
+                              ? '单文件'
+                              : rec.source === 'batch'
+                                ? '批量'
+                                : rec.source === 'cli'
+                                  ? '命令行 CLI'
+                                  : '热文件夹'}
                           </span>
                           <span className="text-emerald-600">
                             {rec.outputSha256?.toLowerCase() === report.fileSha256.toLowerCase()

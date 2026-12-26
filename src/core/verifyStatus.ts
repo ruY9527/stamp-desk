@@ -65,9 +65,11 @@ export function evaluateVerifyStatus(
         summary: '检测到数字签名摘要不匹配，文档在签署后可能已被篡改！',
       }
     }
-    const allClean = signatures.every(
-      (s) => s.integrityValid && s.coversWholeDocument && s.certNotExpired && !s.isSelfSigned
-    )
+    // 多重会签时前序合法签名天然不覆盖后续增量，仅要求最新（或至少一条）签名覆盖至文件末尾
+    const latestCoversWhole = signatures.some((s) => s.coversWholeDocument)
+    const allClean =
+      latestCoversWhole &&
+      signatures.every((s) => s.integrityValid && s.certNotExpired && !s.isSelfSigned)
     if (allClean) {
       return {
         overallStatus: 'verified',
@@ -77,7 +79,7 @@ export function evaluateVerifyStatus(
     const reasons: string[] = []
     if (signatures.some((s) => s.isSelfSigned)) reasons.push('包含自签名证书')
     if (signatures.some((s) => !s.certNotExpired)) reasons.push('证书已过期')
-    if (signatures.some((s) => !s.coversWholeDocument)) reasons.push('签署后存在增量追加内容')
+    if (!latestCoversWhole) reasons.push('签署后存在增量追加内容')
     return {
       overallStatus: 'warning',
       summary: `数字签名完整性通过（${reasons.join('、')}）`,

@@ -290,6 +290,37 @@ const electronAPI: ElectronAPI = {
     }
   },
 
+  /** 【FEAT-50】单模板分享包导出 / 导入 */
+  exportTemplateShare: (pkg, defaultName) =>
+    ipcRenderer.invoke(IpcChannels.EXPORT_TEMPLATE_SHARE, pkg, defaultName) as Promise<string | null>,
+  importTemplateShare: (filePath?: string) =>
+    ipcRenderer.invoke(IpcChannels.IMPORT_TEMPLATE_SHARE, filePath) as Promise<{
+      filePath: string
+      pkg: import('../core/templateShare').SharedTemplatePackage
+    } | null>,
+
+  /** 【FEAT-55】本机受信任证书白名单与核验报告导出 */
+  listTrustedCerts: () =>
+    ipcRenderer.invoke(IpcChannels.LIST_TRUSTED_CERTS) as Promise<
+      import('../core/verifyStatus').TrustedCertEntry[]
+    >,
+  addTrustedCert: (entry) =>
+    ipcRenderer.invoke(IpcChannels.ADD_TRUSTED_CERT, entry) as Promise<
+      import('../core/verifyStatus').TrustedCertEntry[]
+    >,
+  removeTrustedCert: (fingerprintSha256: string) =>
+    ipcRenderer.invoke(IpcChannels.REMOVE_TRUSTED_CERT, fingerprintSha256) as Promise<
+      import('../core/verifyStatus').TrustedCertEntry[]
+    >,
+  exportVerifyReport: (html: string, defaultName: string) =>
+    ipcRenderer.invoke(IpcChannels.EXPORT_VERIFY_REPORT, html, defaultName) as Promise<string | null>,
+
+  /** 【FEAT-56】Electron safeStorage 安全存储 */
+  isSafeStorageAvailable: () =>
+    ipcRenderer.invoke(IpcChannels.IS_SAFE_STORAGE_AVAILABLE) as Promise<boolean>,
+  encryptSecret: (plainText: string) =>
+    ipcRenderer.invoke(IpcChannels.ENCRYPT_SECRET, plainText) as Promise<string>,
+
   /** 监听批量处理进度，返回取消订阅函数 */
   onBatchProgress: (callback: (progress: BatchProgress) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: BatchProgress) => {

@@ -185,9 +185,9 @@ function runJob<T>(payload: Record<string, unknown>): Promise<T> {
   return next
 }
 
-/** 无头重绘动态章（日期/编号/文字/二维码） */
+/** 无头重绘动态章（日期/编号/文字/二维码/逐页页码章） */
 export async function renderDynamicStampsHeadless(
-  items: Array<{ id: string; spec: DynamicStampSpec }>,
+  items: Array<{ id: string; spec: DynamicStampSpec; pageIndex?: number }>,
   ctx: DynamicRenderContext
 ): Promise<Record<string, { base64: string; width: number; height: number }>> {
   if (items.length === 0) return {}

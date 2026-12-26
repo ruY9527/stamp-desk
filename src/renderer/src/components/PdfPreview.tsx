@@ -3,17 +3,23 @@
  * 使用 pdf.js 渲染PDF页面，支持缩放和印章拖拽放置
  */
 
-import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
+import { Ruler } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
-import { TextStampModal } from './TextStampModal'
-import { PdfPasswordModal } from './PdfPasswordModal'
+
+const TextStampModal = lazy(() =>
+  import('./TextStampModal').then((m) => ({ default: m.TextStampModal }))
+)
+const PdfPasswordModal = lazy(() =>
+  import('./PdfPasswordModal').then((m) => ({ default: m.PdfPasswordModal }))
+)
 import { toImageDataUrl } from '../utils/file'
 import { clamp } from '../utils/coordinate'
-import { resolveCrossPageIndices } from '../../../core/pdfMath'
+import { resolveCrossPageIndices, ptToMm } from '../../../core/pdfMath'
 import { isStampPinProtected } from '../../../core/stampPin'
-import { watermarkPreviewStyle } from '../utils/watermarkDraw'
+import { watermarkPreviewStyle, renderWatermarkTile } from '../utils/watermarkDraw'
 import type { SnapLine } from '../utils/alignment'
 import type { CrossPageStampConfig, StampConfig } from '@shared/index'
 
@@ -45,8 +51,13 @@ export function PdfPreview() {
   const pdfPassword = useStampStore((s) => s.pdfPassword)
   const setPdfPassword = useStampStore((s) => s.setPdfPassword)
   const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
+  const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
+  // 【FEAT-53】标尺与 10mm 参考网格开关
+  const [showRulerGrid, setShowRulerGrid] = useState(false)
+  // 【FEAT-52】图片水印平铺 CSS 背景缓存
+  const [imageTileBg, setImageTileBg] = useState<{ backgroundImage: string; backgroundSize: string } | null>(null)
   // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
   const [rendering, setRendering] = useState(false)
@@ -206,11 +217,75 @@ export function PdfPreview() {
     [setZoom]
   )
 
-  // 【FEAT-13】水印预览样式（CSS 平铺），随 zoom 缩放且不变形
-  const watermarkStyle = useMemo(
-    () => (watermark.enabled ? watermarkPreviewStyle(watermark, zoom) : null),
-    [watermark, zoom]
-  )
+  // 【FEAT-13/52】文字水印平铺预览样式，随 zoom 缩放且不变形
+  const watermarkStyle = useMemo(() => {
+    if (!watermark.enabled) return null
+    if (watermark.layout === 'center' || watermark.mode === 'image') return null
+    return watermarkPreviewStyle(watermark, zoom)
+  }, [watermark, zoom])
+
+  // 【FEAT-52】居中单张水印（文字/图片）预览源
+  const centerWatermarkSrc = useMemo(() => {
+    if (!watermark.enabled || watermark.layout !== 'center') return ''
+    if (watermark.mode === 'image') {
+      return watermark.imageBase64 ? `data:image/png;base64,${watermark.imageBase64}` : ''
+    }
+    if (!watermark.text.trim()) return ''
+    const b64 = renderWatermarkTile(watermark)
+    return b64 ? `data:image/png;base64,${b64}` : ''
+  }, [watermark])
+
+  // 【FEAT-52】图片水印平铺背景图异步生成
+  useEffect(() => {
+    if (!watermark.enabled || watermark.mode !== 'image' || watermark.layout === 'center' || !watermark.imageBase64) {
+      setImageTileBg(null)
+      return
+    }
+    let cancelled = false
+    const img = new Image()
+    img.onload = () => {
+      if (cancelled) return
+      const ratio = Math.max(0.06, Math.min(0.6, Number(watermark.imageScale) || 0.18))
+      const pageW = Math.max(200, currentPageSizePt.widthPt || 595)
+      const tileW = pageW * ratio
+      const tileH = tileW * (img.naturalHeight / Math.max(1, img.naturalWidth))
+      const rad = ((watermark.angle ?? -30) * Math.PI) / 180
+      const rotW = Math.ceil(Math.abs(tileW * Math.cos(rad)) + Math.abs(tileH * Math.sin(rad)))
+      const rotH = Math.ceil(Math.abs(tileW * Math.sin(rad)) + Math.abs(tileH * Math.cos(rad)))
+      const cellW = Math.max(rotW, watermark.gapX || 200)
+      const cellH = Math.max(rotH, watermark.gapY || 160)
+      const c = document.createElement('canvas')
+      c.width = Math.max(1, Math.round(cellW))
+      c.height = Math.max(1, Math.round(cellH))
+      const ctx = c.getContext('2d')
+      if (!ctx) return
+      ctx.translate(c.width / 2, c.height / 2)
+      ctx.rotate(rad)
+      ctx.drawImage(img, -tileW / 2, -tileH / 2, tileW, tileH)
+      setImageTileBg({
+        backgroundImage: `url(${c.toDataURL('image/png')})`,
+        backgroundSize: `${Math.round(cellW * zoom)}px ${Math.round(cellH * zoom)}px`,
+      })
+    }
+    img.src = `data:image/png;base64,${watermark.imageBase64}`
+    return () => {
+      cancelled = true
+    }
+  }, [
+    watermark.enabled,
+    watermark.mode,
+    watermark.layout,
+    watermark.imageBase64,
+    watermark.imageScale,
+    watermark.angle,
+    watermark.gapX,
+    watermark.gapY,
+    currentPageSizePt.widthPt,
+    zoom,
+  ])
+
+  const pageWidthMm = ptToMm(currentPageSizePt.widthPt || 595)
+  const pageHeightMm = ptToMm(currentPageSizePt.heightPt || 842)
 
   /** 点击PDF页面放置印章：按 canvas 实际像素比例计算尺寸，修正非正方形页面变形（BUG-03） */
   const handleCanvasClick = useCallback(
@@ -376,25 +451,106 @@ export function PdfPreview() {
 
   return (
     <div
-      className="flex-1 overflow-auto bg-gray-100 dark:bg-secondary/40 p-4"
+      className="flex-1 overflow-auto bg-gray-100 dark:bg-secondary/40 p-4 relative"
       ref={containerRef}
       onWheel={handleWheel}
     >
+      {/* 【FEAT-53】右上角标尺与 10mm 参考网格快捷开关 */}
+      {canvasSize.width > 0 && (
+        <button
+          type="button"
+          onClick={() => setShowRulerGrid((v) => !v)}
+          className={`fixed bottom-12 right-80 z-20 px-2 py-1 rounded-md border text-[11px] shadow-sm flex items-center gap-1 transition-colors ${
+            showRulerGrid
+              ? 'bg-blue-500 text-white border-blue-500'
+              : 'bg-white/90 dark:bg-card/90 text-gray-600 dark:text-muted-foreground border-gray-200 dark:border-border hover:bg-gray-50'
+          }`}
+          title="切换毫米标尺与 10mm 参考网格"
+        >
+          <Ruler size={12} /> 标尺网格
+        </button>
+      )}
       <div className="flex justify-center">
         <div
           className="relative inline-block shadow-lg stamp-drop-zone"
           onClick={handleCanvasClick}
           onMouseDown={handleCanvasMouseDown}
-          style={{ width: canvasSize.width || undefined, height: canvasSize.height || undefined }}
+          style={{
+            width: canvasSize.width || undefined,
+            height: canvasSize.height || undefined,
+            marginTop: showRulerGrid ? 18 : 0,
+            marginLeft: showRulerGrid ? 22 : 0,
+          }}
         >
+          {/* 【FEAT-53】毫米顶部/左侧标尺 */}
+          {showRulerGrid && canvasSize.width > 0 && (
+            <>
+              <div
+                className="absolute -top-[18px] left-0 right-0 h-[18px] bg-gray-50/95 dark:bg-card/95 border-b border-gray-300 dark:border-border pointer-events-none select-none overflow-hidden"
+              >
+                {Array.from({ length: Math.floor(pageWidthMm / 10) + 1 }, (_, i) => i * 10).map((mm) => (
+                  <div
+                    key={`rx-${mm}`}
+                    className="absolute top-0 bottom-0 border-l border-gray-400/70 text-[9px] text-gray-500 pl-0.5 leading-none pt-0.5"
+                    style={{ left: `${(mm / pageWidthMm) * 100}%` }}
+                  >
+                    {mm % 20 === 0 ? mm : ''}
+                  </div>
+                ))}
+              </div>
+              <div
+                className="absolute top-0 bottom-0 -left-[22px] w-[22px] bg-gray-50/95 dark:bg-card/95 border-r border-gray-300 dark:border-border pointer-events-none select-none overflow-hidden"
+              >
+                {Array.from({ length: Math.floor(pageHeightMm / 10) + 1 }, (_, i) => i * 10).map((mm) => (
+                  <div
+                    key={`ry-${mm}`}
+                    className="absolute left-0 right-0 border-t border-gray-400/70 text-[8px] text-gray-500 pl-0.5 leading-none"
+                    style={{ top: `${(mm / pageHeightMm) * 100}%` }}
+                  >
+                    {mm % 20 === 0 ? mm : ''}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
           <canvas ref={canvasRef} className="block bg-white" />
 
-          {/* 【FEAT-13】水印平铺预览层（CSS 背景平铺，导出时由主进程嵌入 PDF） */}
-          {watermarkStyle && canvasSize.width > 0 && (
+          {/* 【FEAT-53】10mm 参考网格覆盖层 */}
+          {showRulerGrid && canvasSize.width > 0 && (
+            <div
+              className="absolute inset-0 pointer-events-none z-10"
+              style={{
+                backgroundImage:
+                  'linear-gradient(to right, rgba(59,130,246,0.14) 1px, transparent 1px), linear-gradient(to bottom, rgba(59,130,246,0.14) 1px, transparent 1px)',
+                backgroundSize: `${(10 / pageWidthMm) * canvasSize.width}px ${(10 / pageHeightMm) * canvasSize.height}px`,
+              }}
+            />
+          )}
+
+          {/* 【FEAT-13/52】水印预览层（支持文字/图片 × 平铺/居中单张） */}
+          {(watermarkStyle || imageTileBg) && canvasSize.width > 0 && (
             <div
               className="absolute inset-0 pointer-events-none"
-              style={{ ...watermarkStyle, opacity: watermark.opacity }}
+              style={{ ...(watermarkStyle || imageTileBg), opacity: watermark.opacity }}
             />
+          )}
+          {centerWatermarkSrc && canvasSize.width > 0 && (
+            <div className="absolute inset-0 pointer-events-none flex items-center justify-center overflow-hidden">
+              <img
+                src={centerWatermarkSrc}
+                alt="居中水印预览"
+                style={{
+                  width: `${Math.round(
+                    Math.max(0.08, Math.min(0.9, Number(watermark.imageScale) || 0.36)) * 100
+                  )}%`,
+                  maxHeight: '85%',
+                  objectFit: 'contain',
+                  opacity: watermark.opacity,
+                  transform: watermark.mode === 'image' ? `rotate(${watermark.angle ?? -30}deg)` : undefined,
+                }}
+              />
+            </div>
           )}
 
           {/* 渲染中指示器 */}
@@ -465,29 +621,31 @@ export function PdfPreview() {
         </div>
       </div>
 
-      {/* 【FEAT-26】双击自由文字章原地二次编辑弹窗 */}
-      {editingTextConfig && (
-        <TextStampModal
-          editingConfig={editingTextConfig}
-          onClose={() => setEditingTextConfig(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {/* 【FEAT-26】双击自由文字章原地二次编辑弹窗 */}
+        {editingTextConfig && (
+          <TextStampModal
+            editingConfig={editingTextConfig}
+            onClose={() => setEditingTextConfig(null)}
+          />
+        )}
 
-      {/* 【FEAT-36】受保护 PDF 密码解密弹窗 */}
-      {passwordPrompt.open && (
-        <PdfPasswordModal
-          fileName={pdfFile?.fileName}
-          incorrect={passwordPrompt.incorrect}
-          onSubmit={(pwd) => {
-            setPdfPassword(pwd)
-            setPasswordAttempt((n) => n + 1)
-          }}
-          onCancel={() => {
-            setPasswordPrompt({ open: false, incorrect: false })
-            setPdfPassword(null)
-          }}
-        />
-      )}
+        {/* 【FEAT-36】受保护 PDF 密码解密弹窗 */}
+        {passwordPrompt.open && (
+          <PdfPasswordModal
+            fileName={pdfFile?.fileName}
+            incorrect={passwordPrompt.incorrect}
+            onSubmit={(pwd) => {
+              setPdfPassword(pwd)
+              setPasswordAttempt((n) => n + 1)
+            }}
+            onCancel={() => {
+              setPasswordPrompt({ open: false, incorrect: false })
+              setPdfPassword(null)
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   )
 }

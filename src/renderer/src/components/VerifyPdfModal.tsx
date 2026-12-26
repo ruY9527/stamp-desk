@@ -15,26 +15,86 @@ import {
   X,
   CheckCircle2,
   XCircle,
+  Download,
+  ShieldPlus,
+  Trash2,
 } from 'lucide-react'
 import { toast } from './Toast'
-import type { PdfVerifyReport } from '@shared/index'
+import { useI18n } from '../hooks/useI18n'
+import { buildVerifyReportHtml } from '../../../core/verifyStatus'
+import type { PdfVerifyReport, TrustedCertEntry } from '@shared/index'
 
 interface VerifyPdfModalProps {
   onClose: () => void
 }
 
 export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
+  const { t } = useI18n()
   const [busy, setBusy] = useState(false)
   const [report, setReport] = useState<PdfVerifyReport | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [trustedCerts, setTrustedCerts] = useState<TrustedCertEntry[]>([])
+  const [showTrusted, setShowTrusted] = useState(false)
   const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
+    void window.electronAPI
+      .listTrustedCerts()
+      .then((list) => {
+        if (mountedRef.current) setTrustedCerts(list)
+      })
+      .catch(() => {})
     return () => {
       mountedRef.current = false
     }
   }, [])
+
+  const handleTrustSignature = async (sig: PdfVerifyReport['signatures'][number]) => {
+    if (!sig.certFingerprintSha256) return
+    try {
+      const next = await window.electronAPI.addTrustedCert({
+        fingerprintSha256: sig.certFingerprintSha256,
+        subjectCN: sig.signerCN,
+        issuerCN: sig.issuerCN,
+        note: '核验弹窗手动信任',
+      })
+      if (!mountedRef.current) return
+      setTrustedCerts(next)
+      toast.success(`已将证书「${sig.signerCN}」加入本机信任列表`)
+      if (report?.filePath) {
+        await runVerify(report.filePath)
+      }
+    } catch (err) {
+      toast.error('加入信任列表失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  const handleRemoveTrusted = async (fp: string) => {
+    try {
+      const next = await window.electronAPI.removeTrustedCert(fp)
+      if (!mountedRef.current) return
+      setTrustedCerts(next)
+      toast.info('已移出本机信任证书列表')
+      if (report?.filePath) {
+        await runVerify(report.filePath)
+      }
+    } catch {
+      toast.error('移除信任证书失败')
+    }
+  }
+
+  const handleExportReport = async () => {
+    if (!report) return
+    try {
+      const html = buildVerifyReportHtml(report)
+      const baseName = report.fileName.replace(/\.pdf$/i, '')
+      const saved = await window.electronAPI.exportVerifyReport(html, `${baseName}_签章核验报告.html`)
+      if (saved) toast.success(`核验报告已导出：${saved.split(/[/\\]/).pop()}`)
+    } catch (err) {
+      toast.error('导出核验报告失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
 
   const runVerify = async (filePath: string) => {
     if (busy) return
@@ -118,12 +178,67 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
       >
         <div className="h-11 px-4 flex items-center justify-between border-b border-gray-200 dark:border-border shrink-0">
           <span className="font-medium text-sm flex items-center gap-1.5">
-            <ShieldCheck size={16} className="text-emerald-600" /> PDF 签章与台账一键核验
+            <ShieldCheck size={16} className="text-emerald-600" /> {t('verify.title')}
           </span>
-          <button onClick={onClose} className="p-1 text-gray-500 hover:text-gray-800">
-            <X size={18} />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowTrusted((v) => !v)}
+              className="px-2 py-1 text-xs border border-gray-200 dark:border-border rounded hover:bg-gray-50 dark:hover:bg-secondary flex items-center gap-1"
+              title="管理本机受信任的内部/自签名证书指纹"
+            >
+              <ShieldPlus size={13} className="text-emerald-600" /> {t('verify.trustStore', { count: trustedCerts.length })}
+            </button>
+            {report && (
+              <button
+                type="button"
+                onClick={() => void handleExportReport()}
+                className="px-2 py-1 text-xs bg-blue-500 text-white rounded hover:bg-blue-600 flex items-center gap-1"
+              >
+                <Download size={13} /> {t('verify.exportReport')}
+              </button>
+            )}
+            <button onClick={onClose} className="p-1 text-gray-500 hover:text-gray-800">
+              <X size={18} />
+            </button>
+          </div>
         </div>
+
+        {/* 【FEAT-55】本机受信任证书指纹管理区 */}
+        {showTrusted && (
+          <div className="px-4 py-2.5 border-b border-gray-200 dark:border-border bg-emerald-50/40 dark:bg-emerald-950/20 text-xs space-y-1.5">
+            <div className="font-medium text-gray-700 dark:text-foreground">
+              本机受信任证书白名单（仅保存公钥 SHA-256 指纹，不含私钥）
+            </div>
+            {trustedCerts.length === 0 ? (
+              <div className="text-gray-400">暂无本机信任证书。核验自签名文档时可一键信任企业内部证书。</div>
+            ) : (
+              <div className="space-y-1 max-h-28 overflow-auto">
+                {trustedCerts.map((c) => (
+                  <div
+                    key={c.fingerprintSha256}
+                    className="flex items-center justify-between gap-2 bg-white dark:bg-card px-2 py-1 rounded border border-gray-200 dark:border-border"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-medium">{c.subjectCN}</span>
+                      <span className="ml-2 font-mono text-[10px] text-gray-400">
+                        {c.fingerprintSha256.slice(0, 16)}…
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveTrusted(c.fingerprintSha256)}
+                      className="text-red-500 hover:text-red-700 p-0.5"
+                      title="移出信任列表"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="p-4 space-y-4 overflow-auto flex-1">
           {/* 拖拽 / 选择区 */}
@@ -199,9 +314,30 @@ export function VerifyPdfModal({ onClose }: VerifyPdfModalProps) {
                             </span>
                           )}
                         </div>
-                        <div className="text-gray-500 dark:text-muted-foreground">
-                          颁发机构：{sig.issuerCN} {sig.isSelfSigned ? '（自签名）' : ''}
+                        <div className="text-gray-500 dark:text-muted-foreground flex items-center justify-between gap-2">
+                          <span>
+                            颁发机构：{sig.issuerCN}
+                            {sig.isTrustedByLocalStore
+                              ? '（命中本机信任证书）'
+                              : sig.isSelfSigned
+                                ? '（自签名）'
+                                : ''}
+                          </span>
+                          {sig.isSelfSigned && sig.integrityValid && !sig.isTrustedByLocalStore && sig.certFingerprintSha256 && (
+                            <button
+                              type="button"
+                              onClick={() => void handleTrustSignature(sig)}
+                              className="px-2 py-0.5 text-[11px] border border-emerald-300 text-emerald-700 dark:text-emerald-300 rounded hover:bg-emerald-50 dark:hover:bg-emerald-950/30 shrink-0"
+                            >
+                              信任此证书
+                            </button>
+                          )}
                         </div>
+                        {sig.reason && (
+                          <div className="text-gray-500 dark:text-muted-foreground">
+                            签署原因：{sig.reason}
+                          </div>
+                        )}
                         {sig.validTo && (
                           <div className="text-gray-500 dark:text-muted-foreground">
                             证书有效期：{new Date(sig.validFrom).toLocaleDateString()} ~{' '}

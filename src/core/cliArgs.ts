@@ -10,7 +10,7 @@
  *   版本：  StampDesk --version | -v
  */
 
-export type CliMode = 'gui' | 'run' | 'batch' | 'help' | 'version' | 'error'
+export type CliMode = 'gui' | 'run' | 'batch' | 'list-templates' | 'help' | 'version' | 'error'
 
 export interface CliParsedArgs {
   mode: CliMode
@@ -23,30 +23,44 @@ export interface CliParsedArgs {
   cert?: string
   /** 证书密码所在的环境变量名（严禁直接通过命令行明文传密码） */
   passwordEnv?: string
+  /** 【FEAT-57】自定义签名原因 */
+  signReason?: string
+  /** 【FEAT-57】自定义签名地点 */
+  signLocation?: string
   /** 可选：覆盖动态递增编号章的起始偏移 */
   serialStart?: number
+  /** 【FEAT-57】批处理输出同名冲突策略 */
+  conflictStrategy: 'rename' | 'overwrite' | 'skip'
+  /** 【FEAT-57】演练模式：仅输出计划与路由命中，不写盘不推进编号 */
+  dryRun: boolean
   flatten: boolean
   dpi: 150 | 200 | 300
   json: boolean
   error?: string
 }
 
-export const CLI_HELP_TEXT = `StampDesk CLI (v1.5.0) - Headless PDF Stamping
+export const CLI_HELP_TEXT = `StampDesk CLI (v1.6.0) - Headless PDF Stamping
 
 Usage:
-  Single: StampDesk --cli --input <file.pdf> --template <id-or-name> --output <out.pdf> [options]
-  Batch:  StampDesk --cli --input-dir <dir> --template <id-or-name> --output-dir <dir> [options]
+  Single:    StampDesk --cli --input <file.pdf> --template <id-or-name> --output <out.pdf> [options]
+  Batch:     StampDesk --cli --input-dir <dir> --template <id-or-name> --output-dir <dir> [options]
+  Templates: StampDesk --cli --list-templates [--json]
 
 Options:
   --cli                     Enable headless CLI mode (no GUI window)
+  --list-templates          List all available saved templates and exit
+  --dry-run                 Simulate stamping/routing without writing files
   --input, -i <path>        Input PDF file path (single mode)
   --output, -o <path>       Output PDF file path (single mode)
   --input-dir <dir>         Input directory containing PDFs (batch mode)
   --output-dir <dir>        Output directory for stamped PDFs (batch mode)
-  --template, -t <ref>      Template ID or exact name (required)
+  --template, -t <ref>      Template ID or exact name (required for stamping)
   --rules <path>            Optional JSON batch routing rules file
+  --conflict <strategy>     Batch filename conflict strategy: rename|overwrite|skip (default: rename)
   --cert <path>             Optional .p12/.pfx certificate for digital signing
   --password-env <VAR>      Environment variable name holding certificate password
+  --sign-reason <text>      Optional custom digital signature reason
+  --sign-location <text>    Optional custom digital signature location
   --serial-start <N>        Optional starting offset for serial number stamps (default: 0)
   --flatten                 Rasterize output PDF to prevent stamp removal
   --dpi <150|200|300>       Flatten DPI preset (default: 200)
@@ -56,9 +70,12 @@ Options:
 `
 
 const VALID_DPIS = new Set([150, 200, 300])
+const VALID_CONFLICTS = new Set(['rename', 'overwrite', 'skip'])
 
 const KNOWN_OPTIONS = new Set([
   '--cli',
+  '--list-templates',
+  '--dry-run',
   '--flatten',
   '--json',
   '--help',
@@ -74,8 +91,11 @@ const KNOWN_OPTIONS = new Set([
   '--template',
   '-t',
   '--rules',
+  '--conflict',
   '--cert',
   '--password-env',
+  '--sign-reason',
+  '--sign-location',
   '--serial-start',
   '--dpi',
   '--password',
@@ -83,7 +103,17 @@ const KNOWN_OPTIONS = new Set([
 
 /** 检测 argv 是否包含 CLI 触发标记（用于跳过单实例锁与主窗口创建） */
 export function hasCliFlag(argv: string[]): boolean {
-  return argv.slice(1).some((a) => a === '--cli' || a === '--help' || a === '-h' || a === '--version' || a === '-v')
+  return argv
+    .slice(1)
+    .some(
+      (a) =>
+        a === '--cli' ||
+        a === '--list-templates' ||
+        a === '--help' ||
+        a === '-h' ||
+        a === '--version' ||
+        a === '-v'
+    )
 }
 
 /** 解析命令行参数 */
@@ -91,6 +121,8 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
   const args = argv.slice(1)
   const result: CliParsedArgs = {
     mode: 'gui',
+    conflictStrategy: 'rename',
+    dryRun: false,
     flatten: false,
     dpi: 200,
     json: args.includes('--json'),
@@ -106,13 +138,18 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     }
   }
 
-  const cliRequested = args.includes('--cli')
+  const listTemplatesRequested = args.includes('--list-templates')
+  const cliRequested = args.includes('--cli') || listTemplatesRequested
   const isMissingValue = (next: string | undefined): boolean =>
     !next || KNOWN_OPTIONS.has(next)
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i]
-    if (token === '--cli') {
+    if (token === '--cli' || token === '--list-templates') {
+      continue
+    }
+    if (token === '--dry-run') {
+      result.dryRun = true
       continue
     }
     if (token === '--flatten') {
@@ -171,6 +208,26 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
       result.passwordEnv = next
       continue
     }
+    if (token === '--sign-reason') {
+      const next = args[++i]
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --sign-reason' }
+      result.signReason = next
+      continue
+    }
+    if (token === '--sign-location') {
+      const next = args[++i]
+      if (isMissingValue(next)) return { ...result, mode: 'error', error: 'Missing value for --sign-location' }
+      result.signLocation = next
+      continue
+    }
+    if (token === '--conflict') {
+      const next = args[++i]
+      if (!next || !VALID_CONFLICTS.has(next)) {
+        return { ...result, mode: 'error', error: 'Invalid --conflict value (expected rename, overwrite, or skip)' }
+      }
+      result.conflictStrategy = next as 'rename' | 'overwrite' | 'skip'
+      continue
+    }
     if (token === '--serial-start') {
       const raw = args[++i]
       const n = Number(raw)
@@ -203,6 +260,10 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
 
   if (!cliRequested) {
     return result
+  }
+
+  if (listTemplatesRequested) {
+    return { ...result, mode: 'list-templates' }
   }
 
   if (!result.template) {

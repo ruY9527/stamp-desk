@@ -26,6 +26,24 @@ export interface PdfSignatureEntry {
   certNotExpired: boolean
   /** 是否自签名证书（subject === issuer） */
   isSelfSigned: boolean
+  /** 【FEAT-55】签名者证书 DER SHA-256 指纹（小写 64 位 hex，用于本机信任白名单比对） */
+  certFingerprintSha256?: string
+  /** 【FEAT-55】是否命中本机受信任证书白名单 */
+  isTrustedByLocalStore?: boolean
+}
+
+/** 【FEAT-55】本机受信任证书白名单条目（仅存公钥指纹与展示元数据，不含私钥） */
+export interface TrustedCertEntry {
+  /** 证书 DER SHA-256 指纹（小写 hex） */
+  fingerprintSha256: string
+  /** 主体名称 CN */
+  subjectCN: string
+  /** 颁发机构 CN/O */
+  issuerCN: string
+  /** 用户备注（如：集团内部法务根证书） */
+  note?: string
+  /** 添加时间戳 */
+  addedAt: number
 }
 
 export type VerifyOverallStatus = 'verified' | 'warning' | 'tampered' | 'unsigned'
@@ -67,17 +85,21 @@ export function evaluateVerifyStatus(
     }
     // 多重会签时前序合法签名天然不覆盖后续增量，仅要求最新（或至少一条）签名覆盖至文件末尾
     const latestCoversWhole = signatures.some((s) => s.coversWholeDocument)
+    const isEffectivelyTrusted = (s: PdfSignatureEntry) => !s.isSelfSigned || Boolean(s.isTrustedByLocalStore)
     const allClean =
       latestCoversWhole &&
-      signatures.every((s) => s.integrityValid && s.certNotExpired && !s.isSelfSigned)
+      signatures.every((s) => s.integrityValid && s.certNotExpired && isEffectivelyTrusted(s))
     if (allClean) {
+      const anyLocalTrust = signatures.some((s) => s.isSelfSigned && s.isTrustedByLocalStore)
       return {
         overallStatus: 'verified',
-        summary: `共 ${signatures.length} 个数字签名完整有效，文档未被篡改`,
+        summary: anyLocalTrust
+          ? `共 ${signatures.length} 个数字签名完整有效（命中本机信任证书），文档未被篡改`
+          : `共 ${signatures.length} 个数字签名完整有效，文档未被篡改`,
       }
     }
     const reasons: string[] = []
-    if (signatures.some((s) => s.isSelfSigned)) reasons.push('包含自签名证书')
+    if (signatures.some((s) => s.isSelfSigned && !s.isTrustedByLocalStore)) reasons.push('包含未信任的自签名证书')
     if (signatures.some((s) => !s.certNotExpired)) reasons.push('证书已过期')
     if (!latestCoversWhole) reasons.push('签署后存在增量追加内容')
     return {
@@ -97,4 +119,109 @@ export function evaluateVerifyStatus(
     overallStatus: 'unsigned',
     summary: '未检测到数字签名，且未在本机签章台账中找到匹配记录',
   }
+}
+
+/** HTML 特殊字符转义（防报告注入） */
+function escapeHtml(text: string): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/**
+ * 【FEAT-55】生成可归档/打印的自包含 HTML《电子签章核验报告》
+ */
+export function buildVerifyReportHtml(report: PdfVerifyReport, generatedAt = new Date()): string {
+  const statusMap: Record<VerifyOverallStatus, { label: string; color: string; bg: string }> = {
+    verified: { label: '核验通过（完整有效）', color: '#047857', bg: '#ecfdf5' },
+    warning: { label: '完整性通过（需注意提醒）', color: '#b45309', bg: '#fffbeb' },
+    tampered: { label: '检测到篡改风险', color: '#b91c1c', bg: '#fef2f2' },
+    unsigned: { label: '未检测到签名或台账', color: '#374151', bg: '#f3f4f6' },
+  }
+  const st = statusMap[report.overallStatus]
+  const sigRows =
+    report.signatures.length === 0
+      ? '<tr><td colspan="6" class="empty">文档未携带 PKCS#7 内嵌数字签名</td></tr>'
+      : report.signatures
+          .map(
+            (s, i) => `<tr>
+              <td>#${i + 1}</td>
+              <td>${escapeHtml(s.signerCN)}</td>
+              <td>${escapeHtml(s.issuerCN)}${s.isTrustedByLocalStore ? ' <span class="tag ok">本机信任</span>' : s.isSelfSigned ? ' <span class="tag warn">自签名</span>' : ''}</td>
+              <td>${escapeHtml(s.validFrom.slice(0, 10))} ~ ${escapeHtml(s.validTo.slice(0, 10))}</td>
+              <td>${s.integrityValid ? '<span class="tag ok">完整</span>' : '<span class="tag bad">损坏/篡改</span>'}${s.coversWholeDocument ? '' : ' <span class="tag warn">非末尾</span>'}</td>
+              <td>${escapeHtml(s.reason || '—')}</td>
+            </tr>`
+          )
+          .join('\n')
+
+  const auditRows =
+    report.matchedAuditRecords.length === 0
+      ? '<tr><td colspan="5" class="empty">未命中本机签章台账记录</td></tr>'
+      : report.matchedAuditRecords
+          .map(
+            (r) => `<tr>
+              <td>${escapeHtml(new Date(r.timestamp).toLocaleString())}</td>
+              <td>${escapeHtml(r.source)}</td>
+              <td>${escapeHtml(r.sourceFileName)}</td>
+              <td>${escapeHtml((r.stampNames || []).join('、') || '—')}</td>
+              <td>${escapeHtml(r.templateName || '—')}</td>
+            </tr>`
+          )
+          .join('\n')
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>电子签章核验报告 - ${escapeHtml(report.fileName)}</title>
+<style>
+  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; color: #1f2937; max-width: 900px; margin: 32px auto; padding: 0 24px; line-height: 1.6; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .meta { color: #6b7280; font-size: 12px; margin-bottom: 20px; }
+  .banner { padding: 14px 18px; border-radius: 8px; border: 1px solid ${st.color}33; background: ${st.bg}; color: ${st.color}; margin-bottom: 20px; }
+  .banner strong { font-size: 16px; display: block; margin-bottom: 4px; }
+  h2 { font-size: 15px; margin: 22px 0 10px; border-left: 3px solid #2563eb; padding-left: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px; }
+  th, td { border: 1px solid #e5e7eb; padding: 8px 10px; text-align: left; word-break: break-all; }
+  th { background: #f9fafb; font-weight: 600; }
+  .mono { font-family: Consolas, monospace; font-size: 12px; }
+  .empty { text-align: center; color: #9ca3af; }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; }
+  .tag.ok { background: #d1fae5; color: #065f46; }
+  .tag.warn { background: #fef3c7; color: #92400e; }
+  .tag.bad { background: #fee2e2; color: #991b1b; }
+  .footer { margin-top: 28px; font-size: 11px; color: #9ca3af; border-top: 1px solid #e5e7eb; padding-top: 10px; }
+</style>
+</head>
+<body>
+  <h1>StampDesk 电子签章与文档核验报告</h1>
+  <div class="meta">报告生成时间：${escapeHtml(generatedAt.toISOString())}</div>
+  <div class="banner">
+    <strong>${escapeHtml(st.label)}</strong>
+    <span>${escapeHtml(report.summary)}</span>
+  </div>
+  <h2>一、待核验文件信息</h2>
+  <table>
+    <tr><th style="width:140px">文件名</th><td>${escapeHtml(report.fileName)}</td></tr>
+    <tr><th>文件路径</th><td class="mono">${escapeHtml(report.filePath)}</td></tr>
+    <tr><th>文件大小</th><td>${report.fileSize.toLocaleString()} bytes</td></tr>
+    <tr><th>文件 SHA-256</th><td class="mono">${escapeHtml(report.fileSha256)}</td></tr>
+  </table>
+  <h2>二、PDF 数字签名核验明细（${report.signatures.length}）</h2>
+  <table>
+    <thead><tr><th>#</th><th>签名主体</th><th>颁发机构</th><th>有效期</th><th>完整性</th><th>签署原因</th></tr></thead>
+    <tbody>${sigRows}</tbody>
+  </table>
+  <h2>三、本地签章台账溯源记录（${report.matchedAuditRecords.length}）</h2>
+  <table>
+    <thead><tr><th>签章时间</th><th>来源</th><th>源文件</th><th>印章</th><th>模板</th></tr></thead>
+    <tbody>${auditRows}</tbody>
+  </table>
+  <div class="footer">本报告由 StampDesk 离线本地核验生成，文件完整性依赖标准 PKCS#7 密码学校验与本机 SHA-256 台账比对。</div>
+</body>
+</html>`
 }

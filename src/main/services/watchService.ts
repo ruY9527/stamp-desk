@@ -15,7 +15,7 @@
 
 import fs from 'fs'
 import path from 'path'
-import { Notification } from 'electron'
+import { Notification, safeStorage } from 'electron'
 import type {
   WatchConfig,
   WatchLogEntry,
@@ -38,6 +38,7 @@ import {
 } from '../../core/watchRules'
 import { nextSerialStartNumber } from '../../core/dynamicStamp'
 import * as storageService from './storageService'
+import * as signatureService from './signatureService'
 import * as pdfService from './pdfService'
 import { appendAuditRecordFromFile, hashFile } from './auditService'
 import {
@@ -212,17 +213,22 @@ function resolveTemplateDrawItems(
   for (const ps of template.stamps || []) {
     const config = byId.get(ps.stampConfigId)
     if (!config) continue
-    const imageBase64 = getImg(config)
-    if (ps.pageRule) {
-      const targetPages = resolvePageRule(ps.pageRule, pageCount)
-      for (const pageIndex of targetPages) {
-        stamps.push({
-          imageBase64,
-          position: { ...ps.position, pageIndex },
-        })
+    const targetPages = ps.pageRule
+      ? resolvePageRule(ps.pageRule, pageCount)
+      : [ps.position.pageIndex]
+    for (const pageIndex of targetPages) {
+      let imageBase64: string
+      if (config.dynamicSpec?.kind === 'pageNumber') {
+        const entry = dynamicOverride?.[`${config.id}@${pageIndex}`]
+        if (entry && !entry.base64) continue
+        imageBase64 = entry?.base64 || config.imageBase64
+      } else {
+        imageBase64 = getImg(config)
       }
-    } else {
-      stamps.push({ imageBase64, position: ps.position })
+      stamps.push({
+        imageBase64,
+        position: { ...ps.position, pageIndex },
+      })
     }
   }
   const crossPageStamps: CrossPageDrawItem[] = []
@@ -292,16 +298,27 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
     )
     let dynamicOverride: Record<string, { base64: string; width: number; height: number }> | undefined
     if (dynamicConfigs.length > 0) {
-      dynamicOverride = await renderDynamicStampsHeadless(
-        dynamicConfigs.map((c) => ({ id: c.id, spec: c.dynamicSpec! })),
-        {
-          fileName,
-          pageCount,
-          sha256: sourceSha,
-          indexOffset: 0,
-          date: new Date(),
+      const renderItems: Array<{
+        id: string
+        spec: NonNullable<StampConfig['dynamicSpec']>
+        pageIndex?: number
+      }> = []
+      for (const c of dynamicConfigs) {
+        if (c.dynamicSpec?.kind === 'pageNumber') {
+          for (let p = 0; p < pageCount; p++) {
+            renderItems.push({ id: `${c.id}@${p}`, spec: c.dynamicSpec, pageIndex: p })
+          }
+        } else {
+          renderItems.push({ id: c.id, spec: c.dynamicSpec! })
         }
-      )
+      }
+      dynamicOverride = await renderDynamicStampsHeadless(renderItems, {
+        fileName,
+        pageCount,
+        sha256: sourceSha,
+        indexOffset: 0,
+        date: new Date(),
+      })
       if (!isRuntimeActive()) return
     }
 
@@ -361,6 +378,27 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       if (!isRuntimeActive()) return
       pdfBytes = await pdfService.createFlattenedPdf(pages)
       flattened = true
+    }
+
+    // 【FEAT-56】规则开启 P12 自动签章时，通过系统 safeStorage 解密托管口令并在内存中完成签名
+    let signed = false
+    if (rule.signEnabled && rule.certPath) {
+      let certPassword = ''
+      if (rule.encryptedCertPassword) {
+        if (!safeStorage.isEncryptionAvailable()) {
+          throw new Error('系统安全存储（safeStorage）不可用，无法解密热文件夹证书口令')
+        }
+        certPassword = safeStorage.decryptString(Buffer.from(rule.encryptedCertPassword, 'base64'))
+      }
+      pdfBytes = await signatureService.signPdf({
+        pdfBytes,
+        certPath: rule.certPath,
+        password: certPassword,
+        reason: rule.signReason,
+        location: rule.signLocation,
+      })
+      if (!isRuntimeActive()) return
+      signed = true
     }
 
     // 【FEAT-22】按规则的文件名模板与冲突策略输出（绝不覆写源文件）
@@ -441,7 +479,7 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       stampNames: Array.from(auditStampNames),
       templateName: template.name,
       flattened,
-      signed: false,
+      signed,
       watermarked: !!template.watermark?.enabled,
       status: 'success',
     })

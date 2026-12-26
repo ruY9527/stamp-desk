@@ -26,11 +26,18 @@ export type {
   DynamicSerialSpec,
   DynamicTextSpec,
   DynamicQrSpec,
+  DynamicPageNumberSpec,
 } from '../core/dynamicStamp'
 export type { AlignMode, DistributeAxis } from '../core/alignMath'
 export type { DynamicRenderContext } from '../core/qrTemplate'
 export type { BatchRoutingRule, RoutingMatchType } from '../core/batchRouter'
-export type { PdfSignatureEntry, PdfVerifyReport, VerifyOverallStatus } from '../core/verifyStatus'
+export type {
+  PdfSignatureEntry,
+  PdfVerifyReport,
+  VerifyOverallStatus,
+  TrustedCertEntry,
+} from '../core/verifyStatus'
+export type { SharedTemplatePackage, SharedStampStub } from '../core/templateShare'
 export type { PdfPageOp } from '../core/pageOrder'
 export type { AuditRecord, AuditSource, AuditQueryFilter } from '../core/auditExport'
 export type { WatchConflictStrategy } from '../core/watchRules'
@@ -92,6 +99,10 @@ export interface StampConfig {
   pinHash?: string
   /** 【FEAT-35】印章使用权限 PIN 随机盐值 */
   pinSalt?: string
+  /** 【FEAT-54】是否置顶收藏 */
+  pinned?: boolean
+  /** 【FEAT-54】自定义排序权重（越小越靠前） */
+  sortOrder?: number
 }
 
 /** PDF 文件信息 */
@@ -336,6 +347,17 @@ export enum IpcChannels {
   CHECK_UPDATE = 'check-update',
   OPEN_EXTERNAL_URL = 'open-external-url',
   OPEN_EXTERNAL_PDF = 'open-external-pdf',
+  /** 【FEAT-50】单模板分享包（.sdtemplate.json）导出 / 导入 */
+  EXPORT_TEMPLATE_SHARE = 'export-template-share',
+  IMPORT_TEMPLATE_SHARE = 'import-template-share',
+  /** 【FEAT-55】本机受信任证书白名单与核验报告导出 */
+  LIST_TRUSTED_CERTS = 'list-trusted-certs',
+  ADD_TRUSTED_CERT = 'add-trusted-cert',
+  REMOVE_TRUSTED_CERT = 'remove-trusted-cert',
+  EXPORT_VERIFY_REPORT = 'export-verify-report',
+  /** 【FEAT-56】Electron safeStorage 安全凭据托管（热文件夹 P12 密码加密） */
+  IS_SAFE_STORAGE_AVAILABLE = 'is-safe-storage-available',
+  ENCRYPT_SECRET = 'encrypt-secret',
 }
 
 /** 轻量 PDF 元数据【BUG-09】 */
@@ -484,6 +506,26 @@ export interface ElectronAPI {
   openExternalUrl: (url: string) => Promise<void>
   /** 【FEAT-33】监听系统文件关联/命令行打开的 PDF 路径 */
   onOpenExternalPdf: (callback: (filePath: string) => void) => () => void
+  /** 【FEAT-50】导出单模板分享包（.sdtemplate.json，支持完整/脱敏） */
+  exportTemplateShare: (
+    pkg: import('../core/templateShare').SharedTemplatePackage,
+    defaultName: string
+  ) => Promise<string | null>
+  /** 【FEAT-50】选择并解析单模板分享包（可选传指定文件路径用于拖拽导入） */
+  importTemplateShare: (filePath?: string) => Promise<{
+    filePath: string
+    pkg: import('../core/templateShare').SharedTemplatePackage
+  } | null>
+  /** 【FEAT-55】本机受信任证书白名单 */
+  listTrustedCerts: () => Promise<import('../core/verifyStatus').TrustedCertEntry[]>
+  addTrustedCert: (entry: Omit<import('../core/verifyStatus').TrustedCertEntry, 'addedAt'>) => Promise<import('../core/verifyStatus').TrustedCertEntry[]>
+  removeTrustedCert: (fingerprintSha256: string) => Promise<import('../core/verifyStatus').TrustedCertEntry[]>
+  /** 【FEAT-55】导出 HTML 核验报告 */
+  exportVerifyReport: (html: string, defaultName: string) => Promise<string | null>
+  /** 【FEAT-56】检测系统钥匙串/DPAPI 安全存储是否可用 */
+  isSafeStorageAvailable: () => Promise<boolean>
+  /** 【FEAT-56】用 Electron safeStorage 加密敏感字符串并返回 base64 密文 */
+  encryptSecret: (plainText: string) => Promise<string>
 }
 
 /** 【FEAT-07】印章库+模板备份包结构 */
@@ -519,6 +561,10 @@ export interface BatchSecurityOptions {
   certPath?: string
   /** 证书密码（仅内存会话使用，禁止落盘） */
   certPassword?: string
+  /** 【FEAT-55】自定义签名原因 */
+  signReason?: string
+  /** 【FEAT-55】自定义签名地点 */
+  signLocation?: string
 }
 
 /** 【FEAT-17】批量写盘参数（渲染进程主导扁平化流水线时使用） */
@@ -594,6 +640,16 @@ export interface WatchRule extends WatchConfig {
   moveFailedToDir?: boolean
   /** 【FEAT-29】桌面系统通知（默认 true） */
   notify?: boolean
+  /** 【FEAT-56】热文件夹自动 P12 数字签名 */
+  signEnabled?: boolean
+  /** 【FEAT-56】热文件夹 P12 证书路径 */
+  certPath?: string
+  /** 【FEAT-56】经 Electron safeStorage 加密的证书口令（base64，绝不存明文） */
+  encryptedCertPassword?: string
+  /** 【FEAT-56】自定义签名原因 */
+  signReason?: string
+  /** 【FEAT-56】自定义签名地点 */
+  signLocation?: string
 }
 
 /** 【FEAT-22/33】应用偏好（托盘常驻 + 开机自启） */
@@ -715,6 +771,14 @@ export interface WatermarkConfig {
   gapY: number
   /** 单块水印渲染后的透明 PNG Base64（渲染进程生成，主进程直接平铺） */
   tileImageBase64?: string
+  /** 【FEAT-52】水印类型：text(文字) | image(图片/Logo)，默认 text */
+  mode?: 'text' | 'image'
+  /** 【FEAT-52】水印布局：tile(满页平铺) | center(页面居中单张)，默认 tile */
+  layout?: 'tile' | 'center'
+  /** 【FEAT-52】图片水印原始 PNG/JPG Base64 */
+  imageBase64?: string
+  /** 【FEAT-52】图片水印宽度占页面宽度比例（0.08~0.9，默认 0.32） */
+  imageScale?: number
 }
 
 /** 【FEAT-14】证书主体信息 */
@@ -737,6 +801,12 @@ export interface SignPdfParams {
   certPath: string
   /** 证书密码（仅内存，不落盘） */
   password: string
+  /** 【FEAT-55】自定义签名原因（默认 StampDesk 电子盖章） */
+  reason?: string
+  /** 【FEAT-55】自定义签名地点（默认 StampDesk） */
+  location?: string
+  /** 【FEAT-55】可选联系方式 */
+  contactInfo?: string
 }
 
 /** 【FEAT-31】自签名 P12 证书生成参数 */

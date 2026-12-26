@@ -44,9 +44,9 @@ export function buildSharedTemplatePackage(
   template: {
     id: string
     name: string
-    stamps: Array<{ stampConfigId: string; [k: string]: unknown }>
-    crossPageStamps?: Array<{ stampConfigId: string; [k: string]: unknown }>
-    keywordRules?: Array<{ stampConfigId: string; [k: string]: unknown }>
+    stamps: Array<{ stampConfigId: string }>
+    crossPageStamps?: Array<{ stampConfigId: string }>
+    keywordRules?: Array<{ stampConfigId: string }>
     watermark?: unknown
   },
   allStamps: Array<{

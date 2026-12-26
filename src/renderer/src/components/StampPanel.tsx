@@ -3,26 +3,65 @@
  * 管理印章库、模板、骑缝章配置
  */
 
-import { useEffect, useState } from 'react'
-import { Pencil, Scissors, Download, Upload, Sparkles, Search, X, CalendarDays, PenLine, Star, Lock, Unlock } from 'lucide-react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import {
+  Pencil,
+  Scissors,
+  Download,
+  Upload,
+  Sparkles,
+  Search,
+  X,
+  CalendarDays,
+  PenLine,
+  Star,
+  Lock,
+  Unlock,
+  Hash,
+  Share2,
+  Pin,
+  ArrowUp,
+  ArrowDown,
+} from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { arrayBufferToBase64, generateId, toImageDataUrl, detectImageMimeType, ensurePdfCompatibleImage } from '../utils/file'
 import { clamp } from '../utils/coordinate'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
-import { StampCutoutModal } from './StampCutoutModal'
-import { StampGeneratorModal } from './StampGeneratorModal'
-import { DateStampModal } from './DateStampModal'
 import type { DynamicStampPlacePayload } from './DateStampModal'
-import { SignaturePadModal } from './SignaturePadModal'
-import { PinLockModal } from './PinLockModal'
-import { WatermarkPanel } from './WatermarkPanel'
+import { useI18n } from '../hooks/useI18n'
+
+const StampCutoutModal = lazy(() =>
+  import('./StampCutoutModal').then((m) => ({ default: m.StampCutoutModal }))
+)
+const StampGeneratorModal = lazy(() =>
+  import('./StampGeneratorModal').then((m) => ({ default: m.StampGeneratorModal }))
+)
+const DateStampModal = lazy(() =>
+  import('./DateStampModal').then((m) => ({ default: m.DateStampModal }))
+)
+const PageNumberStampModal = lazy(() =>
+  import('./PageNumberStampModal').then((m) => ({ default: m.PageNumberStampModal }))
+)
+const TemplateImportMapModal = lazy(() =>
+  import('./TemplateImportMapModal').then((m) => ({ default: m.TemplateImportMapModal }))
+)
+const SignaturePadModal = lazy(() =>
+  import('./SignaturePadModal').then((m) => ({ default: m.SignaturePadModal }))
+)
+const PinLockModal = lazy(() =>
+  import('./PinLockModal').then((m) => ({ default: m.PinLockModal }))
+)
+const WatermarkPanel = lazy(() =>
+  import('./WatermarkPanel').then((m) => ({ default: m.WatermarkPanel }))
+)
 import { dynamicStampBadge } from '../../../core/dynamicStamp'
 import { isStampPinProtected } from '../../../core/stampPin'
-import type { StampConfig, CrossPageStampConfig } from '@shared/index'
+import { buildSharedTemplatePackage, type SharedTemplatePackage } from '../../../core/templateShare'
+import type { StampConfig, CrossPageStampConfig, StampTemplate } from '@shared/index'
 
-/** 【FEAT-07】预设分类筛选标签（含文字批注章与防伪二维码章默认分类） */
-const CATEGORY_FILTERS = ['全部', '公章', '财务', '签名', '文字', '防伪', '未分类']
+/** 【FEAT-07/49/54】预设分类筛选标签（含置顶收藏、文字、防伪、页码分类） */
+const CATEGORY_FILTERS = ['全部', '已置顶', '公章', '财务', '签名', '文字', '防伪', '页码', '未分类']
 
 /** 【FEAT-07】按名称关键词自动推断分类 */
 function categoryForName(name: string): string {
@@ -34,7 +73,7 @@ function categoryForName(name: string): string {
 
 /** 【FEAT-07】点击分类标签时循环切换到下一个分类 */
 function nextCategory(current: string | undefined): string {
-  const order = ['公章', '财务', '签名', '文字', '防伪', '未分类']
+  const order = ['公章', '财务', '签名', '文字', '防伪', '页码', '未分类']
   const idx = order.indexOf(current || '未分类')
   return order[(idx + 1) % order.length]
 }
@@ -47,6 +86,7 @@ interface CutoutTarget {
 }
 
 export function StampPanel() {
+  const { t } = useI18n()
   const stampConfigs = useStampStore((s) => s.stampConfigs)
   const selectedStampId = useStampStore((s) => s.selectedStampId)
   const selectStamp = useStampStore((s) => s.selectStamp)
@@ -84,11 +124,85 @@ export function StampPanel() {
   const [renamingStampName, setRenamingStampName] = useState('')
   const [cutoutTarget, setCutoutTarget] = useState<CutoutTarget | null>(null)
   const [showGenerator, setShowGenerator] = useState(false)
-  // 【FEAT-13】日期章 / 手写签名弹窗
+  // 【FEAT-13/49】日期章 / 页码章 / 手写签名弹窗
   const [showDateStamp, setShowDateStamp] = useState(false)
+  const [showPageNumberStamp, setShowPageNumberStamp] = useState(false)
   const [showSignaturePad, setShowSignaturePad] = useState(false)
   // 【FEAT-35】PIN 锁弹窗状态
   const [pinModal, setPinModal] = useState<{ mode: 'unlock' | 'configure'; stamp: StampConfig } | null>(null)
+  // 【FEAT-50】单模板分享包导入弹窗
+  const [importingSharePkg, setImportingSharePkg] = useState<SharedTemplatePackage | null>(null)
+
+  /** 【FEAT-50】导出单模板分享包（完整或脱敏） */
+  const handleExportTemplateShare = async (tpl: StampTemplate, includeStamps: boolean) => {
+    try {
+      const pkg = buildSharedTemplatePackage(tpl, stampConfigs, { includeStamps })
+      const suffix = includeStamps ? '完整包' : '脱敏布局包'
+      const saved = await window.electronAPI.exportTemplateShare(pkg, `${tpl.name}_${suffix}`)
+      if (saved) {
+        toast.success(`模板分享包已导出：${saved.split(/[/\\]/).pop()}`)
+      }
+    } catch (err) {
+      toast.error('导出模板分享包失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  /** 【FEAT-50】打开并解析单模板分享包 */
+  const handleOpenTemplateShare = async () => {
+    try {
+      const res = await window.electronAPI.importTemplateShare()
+      if (!res) return
+      setImportingSharePkg(res.pkg)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导入模板分享包失败')
+    }
+  }
+
+  /** 【FEAT-50】确认导入单模板分享包 */
+  const handleConfirmTemplateShareImport = async (payload: {
+    newStamps: StampConfig[]
+    template: StampTemplate
+  }) => {
+    try {
+      if (payload.newStamps.length > 0) {
+        const nextStamps = [...stampConfigs, ...payload.newStamps]
+        setStampConfigs(nextStamps)
+        await window.electronAPI.saveStamps(nextStamps)
+      }
+      await window.electronAPI.saveTemplate(payload.template)
+      const latestTemplates = await window.electronAPI.listTemplates()
+      setTemplates(latestTemplates)
+      setImportingSharePkg(null)
+      toast.success(
+        `已导入模板「${payload.template.name}」` +
+          (payload.newStamps.length > 0 ? `（含 ${payload.newStamps.length} 枚新印章）` : '')
+      )
+    } catch (err) {
+      toast.error('保存导入模板失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  /** 【FEAT-54】切换印章置顶状态 */
+  const handleTogglePinStamp = (config: StampConfig) => {
+    updateStampConfig(config.id, { pinned: !config.pinned })
+  }
+
+  /** 【FEAT-54】调整印章顺序（在当前排序中上移或下移一位） */
+  const handleMoveStampOrder = (stampId: string, delta: -1 | 1) => {
+    const ordered = [...stampConfigs].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+      return (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+    })
+    const idx = ordered.findIndex((c) => c.id === stampId)
+    const target = idx + delta
+    if (idx < 0 || target < 0 || target >= ordered.length) return
+    const swapped = [...ordered]
+    const [moved] = swapped.splice(idx, 1)
+    swapped.splice(target, 0, moved)
+    const normalized = swapped.map((c, i) => ({ ...c, sortOrder: i }))
+    setStampConfigs(normalized)
+    void window.electronAPI.saveStamps(normalized)
+  }
 
   // 查看的模板若被删除，安全退出详情页（不在 render 期直接 setState）
   useEffect(() => {
@@ -346,10 +460,10 @@ export function StampPanel() {
       {/* Tab 切换 */}
       <div className="flex border-b border-gray-200">
         {[
-          { key: 'stamps', label: '印章库' },
-          { key: 'templates', label: '模板' },
-          { key: 'crosspage', label: '骑缝章' },
-          { key: 'watermark', label: '水印' },
+          { key: 'stamps', label: t('panel.stamps') },
+          { key: 'templates', label: t('panel.templates') },
+          { key: 'crosspage', label: t('panel.crosspage') },
+          { key: 'watermark', label: t('panel.watermark') },
         ].map((tab) => (
           <button
             key={tab.key}
@@ -376,7 +490,7 @@ export function StampPanel() {
               <input
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
-                placeholder="搜索印章名称…"
+                placeholder={t('panel.searchPlaceholder')}
                 className="w-full pl-7 pr-7 py-1.5 text-xs border border-gray-200 rounded-lg outline-none focus:border-blue-400"
               />
               {searchText && (
@@ -406,51 +520,62 @@ export function StampPanel() {
             {/* 【FEAT-06/05】添加 / 生成 / 抠图 入口 */}
             <div className="grid grid-cols-3 gap-1.5">
               <button onClick={handleAddStamp} className="py-1.5 text-xs border border-dashed border-gray-300 rounded text-gray-500 hover:border-blue-400 hover:text-blue-500">
-                + 图片
+                {t('panel.addImage')}
               </button>
               <button onClick={() => setShowGenerator(true)} className="py-1.5 text-xs border border-blue-200 rounded text-blue-600 hover:bg-blue-50 flex items-center justify-center gap-0.5">
-                <Sparkles size={12} /> 生成
+                <Sparkles size={12} /> {t('panel.generate')}
               </button>
               <button
                 onClick={handleAddStampForCutout}
                 className="py-1.5 text-xs border border-emerald-200 rounded text-emerald-600 hover:bg-emerald-50 flex items-center justify-center gap-0.5"
               >
-                <Scissors size={12} /> 抠图
+                <Scissors size={12} /> {t('panel.cutout')}
               </button>
             </div>
 
-            {/* 【FEAT-13】日期章 / 手写签名入口 */}
-            <div className="grid grid-cols-2 gap-1.5">
+            {/* 【FEAT-13/49】日期章 / 页码章 / 手写签名入口 */}
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 onClick={() => setShowDateStamp(true)}
                 className="py-1.5 text-xs border border-amber-200 rounded text-amber-600 hover:bg-amber-50 flex items-center justify-center gap-0.5"
               >
-                <CalendarDays size={12} /> 日期章
+                <CalendarDays size={12} /> {t('panel.dateStamp')}
+              </button>
+              <button
+                onClick={() => setShowPageNumberStamp(true)}
+                className="py-1.5 text-xs border border-indigo-200 rounded text-indigo-600 hover:bg-indigo-50 flex items-center justify-center gap-0.5"
+              >
+                <Hash size={12} /> {t('panel.pageNumberStamp')}
               </button>
               <button
                 onClick={() => setShowSignaturePad(true)}
                 className="py-1.5 text-xs border border-purple-200 rounded text-purple-600 hover:bg-purple-50 flex items-center justify-center gap-0.5"
               >
-                <PenLine size={12} /> 手写签名
+                <PenLine size={12} /> {t('panel.signaturePad')}
               </button>
             </div>
 
             {/* 【FEAT-07】备份导出 / 导入 */}
             <div className="flex gap-1.5">
               <button onClick={handleExportBundle} className="flex-1 py-1.5 text-xs border border-gray-200 rounded text-gray-600 hover:bg-gray-50 flex items-center justify-center gap-1">
-                <Download size={12} /> 导出备份
+                <Download size={12} /> {t('panel.exportBackup')}
               </button>
               <button onClick={handleImportBundle} className="flex-1 py-1.5 text-xs border border-gray-200 rounded text-gray-600 hover:bg-gray-50 flex items-center justify-center gap-1">
-                <Upload size={12} /> 导入备份
+                <Upload size={12} /> {t('panel.importBackup')}
               </button>
             </div>
 
-            {/* 印章网格（按搜索 + 分类过滤） */}
+            {/* 印章网格（按置顶优先 + 自定义顺序 + 搜索 + 分类过滤） */}
             <div className="grid grid-cols-2 gap-2">
-              {stampConfigs
+              {[...stampConfigs]
+                .sort((a, b) => {
+                  if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+                  return (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+                })
                 .filter((c) => (searchText ? c.name.toLowerCase().includes(searchText.toLowerCase()) : true))
                 .filter((c) => {
                   if (categoryFilter === '全部') return true
+                  if (categoryFilter === '已置顶') return Boolean(c.pinned)
                   const cat = c.category || '未分类'
                   return cat === categoryFilter || (categoryFilter === '未分类' && !c.category)
                 })
@@ -471,7 +596,9 @@ export function StampPanel() {
                     className={`relative p-2 border rounded-lg cursor-pointer transition-all group ${
                       selectedStampId === config.id
                         ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-200'
-                        : 'border-gray-200 hover:border-gray-300'
+                        : config.pinned
+                          ? 'border-amber-300 bg-amber-50/30 hover:border-amber-400'
+                          : 'border-gray-200 hover:border-gray-300'
                     }`}
                   >
                     {renamingStampId === config.id ? (
@@ -531,8 +658,40 @@ export function StampPanel() {
                     >
                       {config.category || '未分类'}
                     </button>
-                    {/* 操作按钮组：PIN锁 / 重命名 / 抠图 / 删除 */}
-                    <div className="absolute top-1 right-1 flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    {/* 操作按钮组：置顶 / 顺序 / PIN锁 / 重命名 / 抠图 / 删除 */}
+                    <div className="absolute top-1 right-1 flex flex-wrap justify-end gap-0.5 max-w-[92%] opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleTogglePinStamp(config)
+                        }}
+                        className={`w-5 h-5 rounded-full text-xs flex items-center justify-center shadow ${
+                          config.pinned ? 'bg-amber-500 text-white' : 'bg-white text-amber-500'
+                        }`}
+                        title={config.pinned ? '取消置顶' : '置顶常用印章'}
+                      >
+                        <Pin size={10} />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleMoveStampOrder(config.id, -1)
+                        }}
+                        className="w-5 h-5 bg-white text-gray-600 rounded-full text-xs flex items-center justify-center shadow"
+                        title="前移一位"
+                      >
+                        <ArrowUp size={10} />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleMoveStampOrder(config.id, 1)
+                        }}
+                        className="w-5 h-5 bg-white text-gray-600 rounded-full text-xs flex items-center justify-center shadow"
+                        title="后移一位"
+                      >
+                        <ArrowDown size={10} />
+                      </button>
                       <button
                         onClick={(e) => {
                           e.stopPropagation()
@@ -641,6 +800,13 @@ export function StampPanel() {
         {/* 模板列表 */}
         {activeTab === 'templates' && !viewingTemplateId && (
           <div className="space-y-2">
+            {/* 【FEAT-50】导入单模板分享包入口 */}
+            <button
+              onClick={() => void handleOpenTemplateShare()}
+              className="w-full py-1.5 text-xs border border-dashed border-blue-300 text-blue-600 rounded-lg hover:bg-blue-50 flex items-center justify-center gap-1"
+            >
+              <Upload size={12} /> {t('panel.importTemplateShare')}
+            </button>
             {templates.length === 0 ? (
               <p className="text-sm text-gray-400 text-center py-8">
                 暂无保存的模板
@@ -826,6 +992,24 @@ export function StampPanel() {
               >
                 载入编辑（微调后更新原模板）
               </button>
+
+              {/* 【FEAT-50】单模板独立分享包导出（完整 / 脱敏） */}
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                <button
+                  onClick={() => void handleExportTemplateShare(tpl, true)}
+                  className="py-1.5 text-xs border border-blue-200 text-blue-600 rounded-lg hover:bg-blue-50 flex items-center justify-center gap-1"
+                  title="含引用印章图，自动剔除 PIN 锁"
+                >
+                  <Share2 size={12} /> 导出完整包
+                </button>
+                <button
+                  onClick={() => void handleExportTemplateShare(tpl, false)}
+                  className="py-1.5 text-xs border border-amber-200 text-amber-700 rounded-lg hover:bg-amber-50 flex items-center justify-center gap-1"
+                  title="仅导出布局/规则/水印，不含公章原图"
+                >
+                  <Share2 size={12} /> 导出脱敏包
+                </button>
+              </div>
             </div>
           )
         })()}
@@ -1016,42 +1200,61 @@ export function StampPanel() {
           </div>
         )}
         {/* 【FEAT-13】水印设置 */}
-        {activeTab === 'watermark' && <WatermarkPanel />}
+        {activeTab === 'watermark' && (
+          <Suspense fallback={<div className="text-xs text-gray-400 py-4 text-center">Loading…</div>}>
+            <WatermarkPanel />
+          </Suspense>
+        )}
       </div>
 
-      {/* 【FEAT-05/06】抠图 / 生成器弹窗 */}
-      {cutoutTarget && (
-        <StampCutoutModal source={cutoutTarget} onClose={() => setCutoutTarget(null)} />
-      )}
-      {showGenerator && <StampGeneratorModal onClose={() => setShowGenerator(false)} />}
-      {/* 【FEAT-13】日期章 / 手写签名弹窗 */}
-      {showDateStamp && (
-        <DateStampModal onClose={() => setShowDateStamp(false)} onPlace={handleDateStampPlace} />
-      )}
-      {showSignaturePad && <SignaturePadModal onClose={() => setShowSignaturePad(false)} />}
-      {/* 【FEAT-35】印章 PIN 锁弹窗 */}
-      {pinModal && (
-        <PinLockModal
-          mode={pinModal.mode}
-          stamp={pinModal.stamp}
-          onClose={() => setPinModal(null)}
-          onUnlocked={(stampId) => {
-            unlockStamp(stampId)
-            selectStamp(stampId)
-            toast.success(`已解锁：${pinModal.stamp.name}`)
-          }}
-          onUpdatePin={(stampId, patch) => {
-            updateStampConfig(stampId, patch)
-            if (patch.pinHash) {
-              lockStamp(stampId)
-              toast.success('已设置印章 PIN 锁')
-            } else {
+      <Suspense fallback={null}>
+        {/* 【FEAT-05/06】抠图 / 生成器弹窗 */}
+        {cutoutTarget && (
+          <StampCutoutModal source={cutoutTarget} onClose={() => setCutoutTarget(null)} />
+        )}
+        {showGenerator && <StampGeneratorModal onClose={() => setShowGenerator(false)} />}
+        {/* 【FEAT-13/49】日期章 / 页码章 / 手写签名弹窗 */}
+        {showDateStamp && (
+          <DateStampModal onClose={() => setShowDateStamp(false)} onPlace={handleDateStampPlace} />
+        )}
+        {showPageNumberStamp && (
+          <PageNumberStampModal onClose={() => setShowPageNumberStamp(false)} />
+        )}
+        {showSignaturePad && <SignaturePadModal onClose={() => setShowSignaturePad(false)} />}
+        {/* 【FEAT-50】单模板分享包导入弹窗 */}
+        {importingSharePkg && (
+          <TemplateImportMapModal
+            pkg={importingSharePkg}
+            localStamps={stampConfigs}
+            existingTemplates={templates}
+            onClose={() => setImportingSharePkg(null)}
+            onConfirmImport={(payload) => void handleConfirmTemplateShareImport(payload)}
+          />
+        )}
+        {/* 【FEAT-35】印章 PIN 锁弹窗 */}
+        {pinModal && (
+          <PinLockModal
+            mode={pinModal.mode}
+            stamp={pinModal.stamp}
+            onClose={() => setPinModal(null)}
+            onUnlocked={(stampId) => {
               unlockStamp(stampId)
-              toast.info('已移除印章 PIN 锁')
-            }
-          }}
-        />
-      )}
+              selectStamp(stampId)
+              toast.success(`已解锁：${pinModal.stamp.name}`)
+            }}
+            onUpdatePin={(stampId, patch) => {
+              updateStampConfig(stampId, patch)
+              if (patch.pinHash) {
+                lockStamp(stampId)
+                toast.success('已设置印章 PIN 锁')
+              } else {
+                unlockStamp(stampId)
+                toast.info('已移除印章 PIN 锁')
+              }
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   )
 }

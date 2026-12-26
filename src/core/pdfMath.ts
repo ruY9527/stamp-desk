@@ -195,3 +195,100 @@ export function renderNamePattern(pattern: string, ctx: NamePatternContext): str
   const rendered = pattern.replace(/\{(name|date|time|index)\}/g, (_, key: string) => replacements[key])
   return rendered.replace(ILLEGAL_FILENAME_CHARS, '_').trim()
 }
+
+/** 【FEAT-53】坐标基准参考模式：左上边距 | 右下边距 */
+export type CoordOriginMode = 'top-left' | 'bottom-right'
+
+/** 【FEAT-53】9 宫格快捷锚点 */
+export type AnchorPreset =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'center-left'
+  | 'center'
+  | 'center-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+
+/**
+ * 【FEAT-53】把印章归一化左上坐标换算为物理毫米坐标（支持左上边距 / 右下边距两种基准）
+ */
+export function normalizedPosToMm(
+  pos: { x: number; y: number; width: number; height: number },
+  pageWidthPt: number,
+  pageHeightPt: number,
+  origin: CoordOriginMode = 'top-left'
+): { xMm: number; yMm: number } {
+  if (origin === 'bottom-right') {
+    const rightMarginNorm = Math.max(0, 1 - pos.x - pos.width)
+    const bottomMarginNorm = Math.max(0, 1 - pos.y - pos.height)
+    return {
+      xMm: normalizedToMm(rightMarginNorm, pageWidthPt),
+      yMm: normalizedToMm(bottomMarginNorm, pageHeightPt),
+    }
+  }
+  return {
+    xMm: normalizedToMm(pos.x, pageWidthPt),
+    yMm: normalizedToMm(pos.y, pageHeightPt),
+  }
+}
+
+/**
+ * 【FEAT-53】把物理毫米坐标反算为印章归一化左上坐标，并钳制在页面范围内
+ */
+export function mmPosToNormalized(
+  coords: { xMm: number; yMm: number },
+  sizeNorm: { width: number; height: number },
+  pageWidthPt: number,
+  pageHeightPt: number,
+  origin: CoordOriginMode = 'top-left'
+): { x: number; y: number } {
+  const maxX = Math.max(0, 1 - sizeNorm.width)
+  const maxY = Math.max(0, 1 - sizeNorm.height)
+  const xNormRaw = mmToNormalized(Number.isFinite(coords.xMm) ? coords.xMm : 0, pageWidthPt)
+  const yNormRaw = mmToNormalized(Number.isFinite(coords.yMm) ? coords.yMm : 0, pageHeightPt)
+  const rawX = origin === 'bottom-right' ? 1 - sizeNorm.width - xNormRaw : xNormRaw
+  const rawY = origin === 'bottom-right' ? 1 - sizeNorm.height - yNormRaw : yNormRaw
+  return {
+    x: Math.max(0, Math.min(maxX, rawX)),
+    y: Math.max(0, Math.min(maxY, rawY)),
+  }
+}
+
+/**
+ * 【FEAT-53】根据 9 宫格锚点与页边距（mm）计算印章归一化左上坐标
+ */
+export function computeAnchorPosition(
+  anchor: AnchorPreset,
+  sizeNorm: { width: number; height: number },
+  pageWidthPt: number,
+  pageHeightPt: number,
+  marginMm = 18
+): { x: number; y: number } {
+  const mx = mmToNormalized(Math.max(0, marginMm), pageWidthPt)
+  const my = mmToNormalized(Math.max(0, marginMm), pageHeightPt)
+  const maxX = Math.max(0, 1 - sizeNorm.width)
+  const maxY = Math.max(0, 1 - sizeNorm.height)
+
+  let x = (1 - sizeNorm.width) / 2
+  if (anchor.endsWith('left')) x = mx
+  else if (anchor.endsWith('right')) x = 1 - sizeNorm.width - mx
+
+  let y = (1 - sizeNorm.height) / 2
+  if (anchor.startsWith('top')) y = my
+  else if (anchor.startsWith('bottom')) y = 1 - sizeNorm.height - my
+
+  return {
+    x: Math.max(0, Math.min(maxX, x)),
+    y: Math.max(0, Math.min(maxY, y)),
+  }
+}
+
+/**
+ * 【FEAT-53】把毫米值吸附到指定网格步长（mm）
+ */
+export function snapToGridMm(valueMm: number, stepMm = 5): number {
+  if (!Number.isFinite(valueMm) || !Number.isFinite(stepMm) || stepMm <= 0) return valueMm
+  return Math.round(valueMm / stepMm) * stepMm
+}

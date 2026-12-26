@@ -3,7 +3,7 @@
  * 点击「导出PDF」后弹出，统一配置增强选项并执行完整导出流水线：
  *  盖章 → 水印（渲染进程 Canvas PNG）→ 可选扁平化 → 可选数字签名 → 保存。
  */
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { X, Layers3, Droplets, ShieldCheck, FileSearch, Loader2, KeyRound } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { resolveStampsForExport } from './Toolbar'
@@ -14,30 +14,59 @@ import { FLATTEN_PRESETS, estimateFlattenedSizeKb } from '../../../core/pdfSplit
 import { findLockedStampIds } from '../../../core/pinGuard'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
-import { GenerateCertModal } from './GenerateCertModal'
+import { useI18n } from '../hooks/useI18n'
 import type { CertInfo, FlattenOptions } from '@shared/index'
+
+const GenerateCertModal = lazy(() =>
+  import('./GenerateCertModal').then((m) => ({ default: m.GenerateCertModal }))
+)
 
 interface ExportOptionsModalProps {
   onClose: () => void
 }
 
 export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
+  const { t } = useI18n()
   const pdfFile = useStampStore((s) => s.pdfFile)
   const watermark = useStampStore((s) => s.watermark)
   const pdfBuffer = useStampStore((s) => s.pdfBuffer)
+  const pdfPassword = useStampStore((s) => s.pdfPassword)
+  const isEncryptedPdf = Boolean(pdfPassword)
 
-  // 【FEAT-12/30】扁平化与压缩选项
-  const [flatten, setFlatten] = useState(false)
+  const hasActiveWatermark =
+    watermark.enabled &&
+    (watermark.mode === 'image' ? Boolean(watermark.imageBase64) : Boolean(watermark.text.trim()))
+
+  // 【FEAT-12/30/51】扁平化与压缩选项（加密 PDF 自动开启扁平化以打通解密导出闭环）
+  const [flatten, setFlatten] = useState(isEncryptedPdf)
   const [dpi, setDpi] = useState<150 | 200 | 300>(200)
   const [jpegQuality, setJpegQuality] = useState(0.85)
-  // 【FEAT-14/31】签名选项 + 自签名证书生成弹窗
+  // 【FEAT-14/31/55】签名选项 + 自定义签名原因/地点 + 自签名证书生成弹窗
   const [certPath, setCertPath] = useState('')
   const [password, setPassword] = useState('')
+  const [signReason, setSignReason] = useState(() => {
+    try {
+      return localStorage.getItem('stampdesk.signReason') || 'StampDesk 电子盖章'
+    } catch {
+      return 'StampDesk 电子盖章'
+    }
+  })
+  const [signLocation, setSignLocation] = useState(() => {
+    try {
+      return localStorage.getItem('stampdesk.signLocation') || 'StampDesk'
+    } catch {
+      return 'StampDesk'
+    }
+  })
   const [certInfo, setCertInfo] = useState<CertInfo | null>(null)
   const [verifying, setVerifying] = useState(false)
   const [showGenCert, setShowGenCert] = useState(false)
   const [busy, setBusy] = useState(false)
   const mountedRef = useRef(true)
+
+  useEffect(() => {
+    if (isEncryptedPdf) setFlatten(true)
+  }, [isEncryptedPdf])
 
   useEffect(() => {
     mountedRef.current = true
@@ -111,7 +140,7 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
       pageCount: pdfFile.pageCount,
       sha256,
     })
-    if (stamps.length === 0 && crossPageStamps.length === 0 && !(watermark.enabled && watermark.text.trim())) {
+    if (stamps.length === 0 && crossPageStamps.length === 0 && !hasActiveWatermark) {
       toast.warning('请先放置印章、添加骑缝章或配置水印')
       return
     }
@@ -127,48 +156,83 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
 
     setBusy(true)
     try {
-      // 1) 盖章（含水印 PNG）：水印在渲染进程转透明 PNG 后随参数传给主进程
+      // 1) 准备盖章参数（含文字/图片水印）
       const stampParams: Parameters<typeof window.electronAPI.stampPdf>[0] = {
         filePath: pdfFile.filePath,
         stamps,
         crossPageStamps,
       }
-      // 【FEAT-20】页面被删改 / 合并 / 图片转 PDF 后，优先用内存字节盖章，
-      // 避免投影到磁盘临时文件，也保证导出的页序与预览完全一致。
-      if (pdfBuffer) {
-        stampParams.pdfBytes = new Uint8Array(pdfBuffer.slice(0))
+      if (hasActiveWatermark) {
+        stampParams.watermark =
+          watermark.mode === 'image'
+            ? { ...watermark }
+            : {
+                ...watermark,
+                tileImageBase64: renderWatermarkTile(watermark),
+              }
       }
-      if (watermark.enabled && watermark.text.trim()) {
-        stampParams.watermark = {
-          ...watermark,
-          tileImageBase64: renderWatermarkTile(watermark),
+
+      // 【FEAT-51】加密 PDF 解密直通扁平化闭环：先用 pdf.js + 内存口令解密栅格化为干净无加密 PDF，
+      // 再由 pdfService 盖章/骑缝章/水印，最后按所选 DPI 扁平化合成防篡改 PDF。
+      let bytes: Uint8Array
+      if (isEncryptedPdf) {
+        toast.info('检测到加密 PDF，正在使用会话密码解密并扁平化导出…')
+        const rawSourceBytes = pdfBuffer
+          ? new Uint8Array(pdfBuffer.slice(0))
+          : new Uint8Array(await window.electronAPI.readFile(pdfFile.filePath))
+        const decryptedPages = await rasterizePdfPages(
+          rawSourceBytes,
+          dpi,
+          undefined,
+          Math.max(0.9, jpegQuality),
+          pdfPassword
+        )
+        const cleanUnencryptedPdf = await window.electronAPI.flattenPdf(decryptedPages, {
+          dpi,
+          jpegQuality: Math.max(0.9, jpegQuality),
+        })
+        stampParams.pdfBytes = cleanUnencryptedPdf
+        const stampedClean = await window.electronAPI.stampPdf(stampParams)
+        const finalPages = await rasterizePdfPages(stampedClean, dpi, undefined, jpegQuality)
+        bytes = await window.electronAPI.flattenPdf(finalPages, { dpi, jpegQuality })
+      } else {
+        // 【FEAT-20】页面被删改 / 合并 / 图片转 PDF 后，优先用内存字节盖章
+        if (pdfBuffer) {
+          stampParams.pdfBytes = new Uint8Array(pdfBuffer.slice(0))
+        }
+        bytes = await window.electronAPI.stampPdf(stampParams)
+
+        // 2) 【FEAT-12/30】扁平化：按 DPI 与 JPEG 质量栅格化后重建图像页 PDF
+        if (flatten) {
+          toast.info('正在扁平化，请稍候…')
+          const pages = await rasterizePdfPages(
+            bytes,
+            dpi,
+            (r) => {
+              void r
+            },
+            jpegQuality
+          )
+          const options: FlattenOptions = { dpi, jpegQuality }
+          bytes = await window.electronAPI.flattenPdf(pages, options)
         }
       }
-      let bytes: Uint8Array = await window.electronAPI.stampPdf(stampParams)
 
-      // 2) 【FEAT-12/30】扁平化：按 DPI 与 JPEG 质量栅格化后重建图像页 PDF
-      if (flatten) {
-        toast.info('正在扁平化，请稍候…')
-        const pages = await rasterizePdfPages(
-          bytes,
-          dpi,
-          (r) => {
-            void r
-          },
-          jpegQuality,
-          useStampStore.getState().pdfPassword
-        )
-        const options: FlattenOptions = { dpi, jpegQuality }
-        bytes = await window.electronAPI.flattenPdf(pages, options)
-      }
-
-      // 3) 【FEAT-14】数字签名：证书验证通过后注入 PKCS#7 签名
+      // 3) 【FEAT-14/55】数字签名：证书验证通过后注入 PKCS#7 签名（支持自定义原因/地点）
       if (certPath && certInfo) {
+        try {
+          localStorage.setItem('stampdesk.signReason', signReason.trim() || 'StampDesk 电子盖章')
+          localStorage.setItem('stampdesk.signLocation', signLocation.trim() || 'StampDesk')
+        } catch {
+          // 忽略存储不可用
+        }
         toast.info('正在附加数字签名…')
         bytes = await window.electronAPI.signPdf({
           pdfBytes: bytes,
           certPath,
           password,
+          reason: signReason.trim() || undefined,
+          location: signLocation.trim() || undefined,
         })
       }
 
@@ -197,9 +261,9 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
           outputPath: saved,
           pageCount: pdfFile.pageCount,
           stampNames,
-          flattened: flatten,
+          flattened: flatten || isEncryptedPdf,
           signed: !!(certPath && certInfo),
-          watermarked: watermark.enabled && !!watermark.text.trim(),
+          watermarked: hasActiveWatermark,
           status: 'success',
         })
         // 【FEAT-33】导出成功后清除未导出草稿
@@ -248,7 +312,7 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
       >
         {/* 标题栏 */}
         <div className="flex items-center justify-between px-5 py-3 border-b">
-          <h2 className="text-base font-semibold">导出选项</h2>
+          <h2 className="text-base font-semibold">{t('export.title')}</h2>
           <button
             disabled={busy}
             onClick={() => {
@@ -264,29 +328,39 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
           {/* 水印状态 */}
           <section>
             <div className="flex items-center gap-1.5 text-sm font-medium mb-1">
-              <Droplets size={15} className="text-blue-500" /> 文字水印
+              <Droplets size={15} className="text-blue-500" /> 水印设置
             </div>
-            {watermark.enabled && watermark.text.trim() ? (
+            {hasActiveWatermark ? (
               <p className="text-xs text-green-600">
-                已启用：「{watermark.text}」（斜向平铺于每页）
+                {watermark.mode === 'image'
+                  ? `已启用图片水印（${watermark.layout === 'center' ? '页面居中单张' : '满页斜向平铺'}）`
+                  : `已启用文字水印：「${watermark.text}」（${watermark.layout === 'center' ? '页面居中单张' : '满页斜向平铺'}）`}
               </p>
             ) : (
-              <p className="text-xs text-gray-400">未启用（可在右侧「水印」标签页配置）</p>
+              <p className="text-xs text-gray-400">未启用（可在右侧「水印」标签页配置文字或图片水印）</p>
             )}
           </section>
 
-          {/* 【FEAT-12】扁平化 */}
+          {/* 【FEAT-12/51】扁平化 */}
           <section className="border rounded-lg p-3 space-y-2">
             <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
               <input
                 type="checkbox"
-                checked={flatten}
+                checked={flatten || isEncryptedPdf}
+                disabled={isEncryptedPdf}
                 onChange={(e) => setFlatten(e.target.checked)}
               />
               <Layers3 size={15} className="text-amber-500" /> 扁平化 PDF
+              {isEncryptedPdf && (
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
+                  加密 PDF 自动启用
+                </span>
+              )}
             </label>
             <p className="text-xs text-gray-400 pl-6">
-              将每页栅格化为图片，文字不再可选中/复制，防止内容被直接提取。
+              {isEncryptedPdf
+                ? '当前 PDF 受密码保护，系统将使用内存会话口令自动解密并扁平化合成防篡改 PDF，口令不会落盘。'
+                : '将每页栅格化为图片，文字不再可选中/复制，防止内容被直接提取。'}
             </p>
             {flatten && (
               <div className="pl-6 space-y-2">
@@ -382,12 +456,26 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
               </p>
             )}
             {certInfo && (
-              <div className="bg-emerald-50 border border-emerald-200 rounded p-2 text-xs space-y-0.5">
+              <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded p-2 text-xs space-y-1.5">
                 <div>颁发给：<span className="font-medium">{certInfo.subjectCN}</span></div>
                 <div>颁发机构：{certInfo.issuerCN}</div>
                 <div>
                   有效期：{new Date(certInfo.validFrom).toLocaleDateString()} ~{' '}
                   {new Date(certInfo.validTo).toLocaleDateString()}
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <input
+                    value={signReason}
+                    onChange={(e) => setSignReason(e.target.value)}
+                    placeholder="签署原因（如：合同盖章确认）"
+                    className="px-2 py-1 text-xs border rounded bg-white dark:bg-secondary dark:border-border"
+                  />
+                  <input
+                    value={signLocation}
+                    onChange={(e) => setSignLocation(e.target.value)}
+                    placeholder="签署地点（如：上海）"
+                    className="px-2 py-1 text-xs border rounded bg-white dark:bg-secondary dark:border-border"
+                  />
                 </div>
               </div>
             )}
@@ -401,31 +489,33 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
             disabled={busy}
             className="px-4 py-2 text-sm border rounded-md hover:bg-white disabled:opacity-50"
           >
-            取消
+            {t('common.cancel')}
           </button>
           <button
             onClick={handleExport}
             disabled={busy}
             className="px-4 py-2 text-sm bg-green-500 text-white rounded-md hover:bg-green-600 disabled:opacity-50 flex items-center gap-1"
           >
-            {busy ? <Loader2 size={14} className="animate-spin" /> : '确认导出'}
+            {busy ? <Loader2 size={14} className="animate-spin" /> : t('export.confirm')}
           </button>
         </div>
       </div>
       {/* 【FEAT-31】内置自签名 P12 证书生成器弹窗 */}
-      {showGenCert && (
-        <GenerateCertModal
-          onClose={() => setShowGenCert(false)}
-          onGenerated={(newPath, newPwd) => {
-            setCertPath(newPath)
-            setPassword(newPwd)
-            void window.electronAPI
-              .verifyCert(newPath, newPwd)
-              .then((info) => setCertInfo(info))
-              .catch(() => setCertInfo(null))
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {showGenCert && (
+          <GenerateCertModal
+            onClose={() => setShowGenCert(false)}
+            onGenerated={(newPath, newPwd) => {
+              setCertPath(newPath)
+              setPassword(newPwd)
+              void window.electronAPI
+                .verifyCert(newPath, newPwd)
+                .then((info) => setCertInfo(info))
+                .catch(() => setCertInfo(null))
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   )
 }

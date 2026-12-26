@@ -474,37 +474,91 @@ async function applyCrossPageStampsCached(
 }
 
 /**
- * 【FEAT-13】平铺文字水印
- * 中文 PNG 已由渲染进程 Canvas 渲染（tileImageBase64，已含旋转），
- * 主进程只负责按 gapX/gapY 网格在每页 drawImage（PDFImage 只 embed 一次以省体积）。
+ * 【FEAT-13 / FEAT-52】文字与图片水印（支持满页平铺与居中单张双模式）
+ * - 文字模式：中文 PNG 已由渲染进程 Canvas 渲染（tileImageBase64，已含旋转）；
+ * - 图片模式：直接嵌入 imageBase64 并按 visualRectToDrawParams 应用角度旋转。
  */
 async function applyWatermark(
   ctx: PdfWorkContext,
   pages: ReturnType<PDFDocument['getPages']>,
   watermark: WatermarkConfig
 ): Promise<void> {
-  if (!watermark.enabled || !watermark.tileImageBase64 || !watermark.text) return
-  const { pdfImage, info } = await getEmbeddedImage(ctx, watermark.tileImageBase64)
-  const tileW = info.width || 200
-  const tileH = info.height || 80
+  if (!watermark.enabled) return
+  const isImageMode = watermark.mode === 'image'
+  const layout = watermark.layout === 'center' ? 'center' : 'tile'
+  const sourceBase64 = isImageMode ? watermark.imageBase64 : watermark.tileImageBase64
+  if (!sourceBase64) return
+  if (!isImageMode && !watermark.text) return
+
+  const { pdfImage, info } = await getEmbeddedImage(ctx, sourceBase64)
+  const opacity = watermark.opacity ?? 0.15
+  const rotation = isImageMode ? watermark.angle ?? -30 : 0
+  const aspect = (info.height || 80) / Math.max(1, info.width || 200)
+
+  if (layout === 'center') {
+    const scaleRatio = Math.max(0.08, Math.min(0.9, Number(watermark.imageScale) || 0.36))
+    for (const page of pages) {
+      const { width: vw, height: vh } = getVisualPageSize(page)
+      let drawW: number
+      let drawH: number
+      if (isImageMode) {
+        drawW = vw * scaleRatio
+        drawH = drawW * aspect
+        if (drawH > vh * 0.85) {
+          drawH = vh * 0.85
+          drawW = drawH / Math.max(0.01, aspect)
+        }
+      } else {
+        const baseW = info.width || 200
+        const baseH = info.height || 80
+        const targetW = Math.min(vw * 0.78, Math.max(baseW, vw * scaleRatio))
+        const ratio = targetW / Math.max(1, baseW)
+        drawW = baseW * ratio
+        drawH = baseH * ratio
+      }
+      const drawParams = visualRectToDrawParams(
+        {
+          xLeft: (vw - drawW) / 2,
+          yTop: (vh - drawH) / 2,
+          width: drawW,
+          height: drawH,
+          rotation,
+        },
+        page
+      )
+      page.drawImage(pdfImage, {
+        ...drawParams,
+        opacity,
+      })
+    }
+    return
+  }
+
   const rawGapX = Number.isFinite(watermark.gapX) && watermark.gapX > 0 ? watermark.gapX : 200
   const rawGapY = Number.isFinite(watermark.gapY) && watermark.gapY > 0 ? watermark.gapY : 160
-  // 间距不应小于图片本身，否则水印块重叠成一团
-  const gapX = Math.max(tileW, rawGapX)
-  const gapY = Math.max(tileH, rawGapY)
 
   for (const page of pages) {
     const { width: vw, height: vh } = getVisualPageSize(page)
+    let tileW = info.width || 200
+    let tileH = info.height || 80
+    if (isImageMode) {
+      const ratio = Math.max(0.06, Math.min(0.6, Number(watermark.imageScale) || 0.18))
+      tileW = vw * ratio
+      tileH = tileW * aspect
+    }
+    // 间距不应小于图片本身，否则水印块重叠成一团
+    const gapX = Math.max(tileW, rawGapX)
+    const gapY = Math.max(tileH, rawGapY)
     // 从负间距起铺，保证页面四角与 /Rotate 页也有覆盖
     for (let y = -gapY; y < vh + gapY; y += gapY) {
       for (let x = -gapX; x < vw + gapX; x += gapX) {
         const drawParams = visualRectToDrawParams(
-          { xLeft: x, yTop: y, width: tileW, height: tileH, rotation: 0 },
+          { xLeft: x, yTop: y, width: tileW, height: tileH, rotation },
           page
         )
         page.drawImage(pdfImage, {
           ...drawParams,
-          opacity: watermark.opacity ?? 0.15,
+          opacity,
         })
       }
     }
@@ -945,6 +999,8 @@ async function runOneBatchTask(
         pdfBytes,
         certPath: security.certPath,
         password: security.certPassword || '',
+        reason: security.signReason,
+        location: security.signLocation,
       })
       signed = true
     }

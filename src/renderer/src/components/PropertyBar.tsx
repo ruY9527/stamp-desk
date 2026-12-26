@@ -10,6 +10,7 @@
  * 保证与页面物理尺寸（A4=210×297mm）一致，且旧版无 mm 字段数据不受影响。
  */
 
+import { useState } from 'react'
 import {
   AlignCenter,
   AlignCenterVertical,
@@ -27,15 +28,35 @@ import {
   Clipboard,
   Undo2,
   Redo2,
+  Grid3X3,
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
+import { useI18n } from '../hooks/useI18n'
 import {
   STAMP_SIZE_PRESETS,
   mmSizeToNormalized,
   normalizedSizeToMm,
+  normalizedPosToMm,
+  mmPosToNormalized,
+  computeAnchorPosition,
+  type AnchorPreset,
+  type CoordOriginMode,
 } from '../../../core/pdfMath'
 
+const ANCHOR_GRID: Array<{ id: AnchorPreset; title: string }> = [
+  { id: 'top-left', title: '左上角' },
+  { id: 'top-center', title: '顶居中' },
+  { id: 'top-right', title: '右上角' },
+  { id: 'center-left', title: '左居中' },
+  { id: 'center', title: '正中央' },
+  { id: 'center-right', title: '右居中' },
+  { id: 'bottom-left', title: '左下角' },
+  { id: 'bottom-center', title: '底居中' },
+  { id: 'bottom-right', title: '右下角' },
+]
+
 export function PropertyBar() {
+  const { t } = useI18n()
   const selectedPlacedStampId = useStampStore((s) => s.selectedPlacedStampId)
   const selectedPlacedStampIds = useStampStore((s) => s.selectedPlacedStampIds)
   const pageStamps = useStampStore((s) => s.pageStamps)
@@ -55,6 +76,9 @@ export function PropertyBar() {
   const redo = useStampStore((s) => s.redo)
   const canUndo = useStampStore((s) => s.past.length > 0)
   const canRedo = useStampStore((s) => s.future.length > 0)
+  // 【FEAT-53】物理毫米坐标基准与 9 宫格快捷锚点面板
+  const [coordOrigin, setCoordOrigin] = useState<CoordOriginMode>('top-left')
+  const [showAnchorMenu, setShowAnchorMenu] = useState(false)
 
   // 定位选中印章（跨页查找，selectedPlacedStampId 为全局唯一）
   let selected: (typeof pageStamps)[number] extends Array<infer T> ? T | undefined : never
@@ -71,6 +95,38 @@ export function PropertyBar() {
   const sizeMm = pos
     ? normalizedSizeToMm(pos.width, pos.height, currentPageSizePt.widthPt, currentPageSizePt.heightPt)
     : { widthMm: 0, heightMm: 0 }
+
+  // 【FEAT-53】当前物理毫米坐标（支持左上边距 / 右下边距切换）
+  const posMm = pos
+    ? normalizedPosToMm(pos, currentPageSizePt.widthPt, currentPageSizePt.heightPt, coordOrigin)
+    : { xMm: 0, yMm: 0 }
+
+  /** 【FEAT-53】修改物理毫米坐标 */
+  const setPosMm = (xMm: number, yMm: number) => {
+    if (!pos || !Number.isFinite(xMm) || !Number.isFinite(yMm)) return
+    const norm = mmPosToNormalized(
+      { xMm: Math.max(0, xMm), yMm: Math.max(0, yMm) },
+      { width: pos.width, height: pos.height },
+      currentPageSizePt.widthPt,
+      currentPageSizePt.heightPt,
+      coordOrigin
+    )
+    updateSelectedStamp({ x: norm.x, y: norm.y })
+  }
+
+  /** 【FEAT-53】一键套用 9 宫格快捷落位（默认页边距 18mm） */
+  const applyAnchor = (anchor: AnchorPreset) => {
+    if (!pos) return
+    const next = computeAnchorPosition(
+      anchor,
+      { width: pos.width, height: pos.height },
+      currentPageSizePt.widthPt,
+      currentPageSizePt.heightPt,
+      18
+    )
+    updateSelectedStamp({ x: next.x, y: next.y })
+    setShowAnchorMenu(false)
+  }
 
   /** 修改 mm 宽高：校验有效正数并换算回归一化比例写入 store */
   const setSizeMm = (widthMm: number, heightMm: number) => {
@@ -195,7 +251,7 @@ export function PropertyBar() {
           </button>
         </div>
       ) : !pos ? (
-        <span className="text-gray-400">点击画布上的印章以编辑属性（Shift+点击或空白框选可多选对齐）</span>
+        <span className="text-gray-400">{t('property.emptyHint')}</span>
       ) : (
         <>
           {/* 【FEAT-02】物理尺寸预设 */}
@@ -206,10 +262,10 @@ export function PropertyBar() {
               const [w, h] = e.target.value.split('x').map(Number)
               if (w && h) applyPreset(w, h)
             }}
-            title="物理尺寸预设"
+            title={t('property.sizePreset')}
             className="border border-gray-200 rounded px-1.5 py-1 text-xs disabled:opacity-40"
           >
-            <option value="">尺寸预设</option>
+            <option value="">{t('property.sizePreset')}</option>
             {STAMP_SIZE_PRESETS.map((p) => (
               <option key={p.label} value={`${p.widthMm}x${p.heightMm}`}>
                 {p.label} ({p.widthMm}×{p.heightMm}mm)
@@ -219,7 +275,7 @@ export function PropertyBar() {
 
           {/* mm 宽高输入 */}
           <label className="flex items-center gap-1 text-gray-600">
-            宽
+            {t('property.width')}
             <input
               type="number"
               min={1}
@@ -235,7 +291,7 @@ export function PropertyBar() {
             mm
           </label>
           <label className="flex items-center gap-1 text-gray-600">
-            高
+            {t('property.height')}
             <input
               type="number"
               min={1}
@@ -251,9 +307,81 @@ export function PropertyBar() {
             mm
           </label>
 
+          {/* 【FEAT-53】毫米级绝对坐标输入 + 9 宫格快捷落位 */}
+          <div className="flex items-center gap-1 border-l border-gray-200 dark:border-border pl-2 relative">
+            <button
+              type="button"
+              onClick={() => setCoordOrigin((o) => (o === 'top-left' ? 'bottom-right' : 'top-left'))}
+              className="px-1.5 py-0.5 rounded border border-gray-200 dark:border-border text-[10px] text-gray-500 hover:bg-gray-50"
+              title="切换坐标参考基准（距左上 / 距右下）"
+            >
+              {coordOrigin === 'top-left' ? t('property.originTopLeft') : t('property.originBottomRight')}
+            </button>
+            <label className="flex items-center gap-0.5 text-gray-600">
+              X
+              <input
+                type="number"
+                min={0}
+                step={1}
+                disabled={!!pos.locked}
+                value={Math.round(posMm.xMm)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v) && v >= 0) setPosMm(v, posMm.yMm)
+                }}
+                className="w-12 border border-gray-200 rounded px-1 py-0.5 disabled:opacity-40"
+              />
+            </label>
+            <label className="flex items-center gap-0.5 text-gray-600">
+              Y
+              <input
+                type="number"
+                min={0}
+                step={1}
+                disabled={!!pos.locked}
+                value={Math.round(posMm.yMm)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v) && v >= 0) setPosMm(posMm.xMm, v)
+                }}
+                className="w-12 border border-gray-200 rounded px-1 py-0.5 disabled:opacity-40"
+              />
+              mm
+            </label>
+            <button
+              type="button"
+              disabled={!!pos.locked}
+              onClick={() => setShowAnchorMenu((v) => !v)}
+              className={`w-7 h-7 flex items-center justify-center rounded border border-gray-200 hover:bg-gray-100 disabled:opacity-40 ${
+                showAnchorMenu ? 'bg-blue-50 border-blue-400 text-blue-600' : ''
+              }`}
+              title="9 宫格快捷落位（页边距 18mm）"
+            >
+              <Grid3X3 size={14} />
+            </button>
+            {showAnchorMenu && (
+              <div className="absolute right-0 top-8 z-40 p-2 bg-white dark:bg-card border border-gray-200 dark:border-border rounded-lg shadow-lg w-32">
+                <div className="text-[10px] text-gray-400 mb-1.5 text-center">9 宫格落位 (18mm)</div>
+                <div className="grid grid-cols-3 gap-1">
+                  {ANCHOR_GRID.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => applyAnchor(item.id)}
+                      title={item.title}
+                      className="h-7 rounded border border-gray-200 dark:border-border hover:bg-blue-500 hover:text-white text-[10px] flex items-center justify-center"
+                    >
+                      •
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* 透明度（拖动开始压入一次历史，拖动中不刷爆撤销栈） */}
           <label className="flex items-center gap-1 text-gray-600 dark:text-muted-foreground">
-            透明度
+            {t('property.opacity')}
             <input
               type="range"
               min={0.1}
@@ -289,7 +417,7 @@ export function PropertyBar() {
 
           {/* 旋转角度 */}
           <label className="flex items-center gap-1 text-gray-600">
-            旋转
+            {t('property.rotation')}
             <input
               type="number"
               min={-360}

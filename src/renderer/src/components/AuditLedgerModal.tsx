@@ -23,6 +23,7 @@ import { filterAuditRecords, AUDIT_SOURCE_LABELS, formatAuditTime } from '../../
 import type { AuditRecord, AuditSource } from '../../../core/auditExport'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
+import { useI18n } from '../hooks/useI18n'
 
 /** 来源筛选项 */
 const SOURCE_OPTIONS: Array<{ value: AuditSource | 'all'; label: string }> = [
@@ -50,6 +51,7 @@ function dayEnd(value: string): number | undefined {
 }
 
 export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
+  const { t } = useI18n()
   const [records, setRecords] = useState<AuditRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [keyword, setKeyword] = useState('')
@@ -159,7 +161,7 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
         {/* 标题栏 */}
         <div className="flex items-center justify-between px-5 py-3 border-b border-gray-200 dark:border-border">
           <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold">签章台账</h2>
+            <h2 className="text-base font-semibold">{t('audit.title')}</h2>
             <span className="text-xs text-gray-400">
               共 {filtered.length} 条 · 成功 {successCount} 条
             </span>
@@ -239,14 +241,14 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
               className="px-2.5 py-1 text-xs bg-emerald-500 text-white rounded hover:bg-emerald-600 disabled:opacity-50 flex items-center gap-1"
             >
               {exporting ? <Loader2 size={12} className="animate-spin" /> : <FileSpreadsheet size={12} />}
-              导出台账 (CSV)
+              {t('audit.exportCsv')}
             </button>
             <button
               onClick={() => void handleClear()}
               disabled={records.length === 0 || loading || exporting}
               className="px-2.5 py-1 text-xs border border-red-200 text-red-600 rounded hover:bg-red-50 disabled:opacity-40 flex items-center gap-1 dark:border-red-900 dark:hover:bg-red-950/40"
             >
-              <Trash2 size={12} /> 清空
+              <Trash2 size={12} /> {t('audit.clear')}
             </button>
           </div>
         </div>

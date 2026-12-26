@@ -4,7 +4,7 @@
  * 【BUG-10】所有通道统一使用 IpcChannels 枚举，消除魔法字符串
  */
 
-import { ipcMain, dialog, shell } from 'electron'
+import { ipcMain, dialog, shell, safeStorage } from 'electron'
 import fs from 'fs/promises'
 import fsSync from 'fs'
 import path from 'path'
@@ -36,6 +36,7 @@ import type {
   AuditQueryFilter,
 } from '../../types'
 import { buildAuditCsv } from '../../core/auditExport'
+import { parseSharedTemplatePackage } from '../../core/templateShare'
 import { createTray, destroyTray, refreshTrayMenu } from '../tray'
 import { getCachedPrefs, updatePrefs } from '../prefs'
 import {
@@ -653,6 +654,98 @@ export function registerIpcHandlers(): void {
     if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
       await shell.openExternal(url)
     }
+  })
+
+  /** 【FEAT-50】导出单模板分享包（.sdtemplate.json） */
+  ipcMain.handle(
+    IpcChannels.EXPORT_TEMPLATE_SHARE,
+    async (
+      _event,
+      pkg: import('../../core/templateShare').SharedTemplatePackage,
+      defaultName: string
+    ) => {
+      const mainWindow = getMainWindow()
+      if (!mainWindow) return null
+      const safeName = (defaultName || 'template').replace(/[\\/:*?"<>|]/g, '_')
+      const finalDefault = safeName.endsWith('.sdtemplate.json')
+        ? safeName
+        : `${safeName}.sdtemplate.json`
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '导出单模板分享包',
+        defaultPath: finalDefault,
+        filters: [{ name: 'StampDesk 模板包', extensions: ['sdtemplate.json', 'json'] }],
+      })
+      if (result.canceled || !result.filePath) return null
+      await fs.writeFile(result.filePath, JSON.stringify(pkg, null, 2), 'utf-8')
+      return result.filePath
+    }
+  )
+
+  /** 【FEAT-50】选择并解析单模板分享包 */
+  ipcMain.handle(IpcChannels.IMPORT_TEMPLATE_SHARE, async (_event, filePath?: string) => {
+    let targetPath = filePath
+    if (!targetPath) {
+      const mainWindow = getMainWindow()
+      if (!mainWindow) return null
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: '导入单模板分享包 (.sdtemplate.json)',
+        filters: [{ name: 'StampDesk 模板包', extensions: ['sdtemplate.json', 'json'] }],
+        properties: ['openFile'],
+      })
+      if (result.canceled || !result.filePaths[0]) return null
+      targetPath = result.filePaths[0]
+    }
+    const raw = await fs.readFile(targetPath, 'utf-8')
+    const parsed = parseSharedTemplatePackage(raw)
+    if (!parsed.ok) {
+      throw new Error(`模板分享包解析失败：${parsed.error}`)
+    }
+    return { filePath: targetPath, pkg: parsed.data }
+  })
+
+  /** 【FEAT-55】本机受信任证书白名单 */
+  ipcMain.handle(IpcChannels.LIST_TRUSTED_CERTS, async () => {
+    return storageService.loadTrustedCerts()
+  })
+  ipcMain.handle(
+    IpcChannels.ADD_TRUSTED_CERT,
+    async (_event, entry: Omit<import('../../core/verifyStatus').TrustedCertEntry, 'addedAt'>) => {
+      return storageService.addTrustedCert(entry)
+    }
+  )
+  ipcMain.handle(IpcChannels.REMOVE_TRUSTED_CERT, async (_event, fingerprintSha256: string) => {
+    return storageService.removeTrustedCert(fingerprintSha256)
+  })
+
+  /** 【FEAT-55】导出 HTML 核验报告 */
+  ipcMain.handle(IpcChannels.EXPORT_VERIFY_REPORT, async (_event, html: string, defaultName: string) => {
+    const mainWindow = getMainWindow()
+    if (!mainWindow) return null
+    const safeName = (defaultName || '签章核验报告.html').replace(/[\\/:*?"<>|]/g, '_')
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出电子签章核验报告',
+      defaultPath: safeName.endsWith('.html') ? safeName : `${safeName}.html`,
+      filters: [{ name: 'HTML 报告', extensions: ['html'] }],
+    })
+    if (result.canceled || !result.filePath) return null
+    await fs.writeFile(result.filePath, html, 'utf-8')
+    return result.filePath
+  })
+
+  /** 【FEAT-56】Electron safeStorage 安全存储 */
+  ipcMain.handle(IpcChannels.IS_SAFE_STORAGE_AVAILABLE, async () => {
+    try {
+      return safeStorage.isEncryptionAvailable()
+    } catch {
+      return false
+    }
+  })
+  ipcMain.handle(IpcChannels.ENCRYPT_SECRET, async (_event, plainText: string) => {
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('当前操作系统不支持安全密钥托管（safeStorage 不可用）')
+    }
+    const encrypted = safeStorage.encryptString(String(plainText ?? ''))
+    return encrypted.toString('base64')
   })
 
   // 说明：process-stamp 通道已删除（BUG-14 死代码清理）

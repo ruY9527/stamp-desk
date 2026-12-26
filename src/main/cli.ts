@@ -14,6 +14,7 @@ import type { BatchRoutingRule, StampConfig, StampTemplate } from '../types'
 import { CLI_HELP_TEXT, type CliParsedArgs } from '../core/cliArgs'
 import { resolvePageRule } from '../core/pageRules'
 import { matchTemplateByFileName } from '../core/batchRouter'
+import { resolveConflictPath } from '../core/batchOutput'
 import * as storageService from './services/storageService'
 import * as pdfService from './services/pdfService'
 import type { StampDrawItem, CrossPageDrawItem } from './services/pdfService'
@@ -49,14 +50,19 @@ function resolveTemplateItems(
   for (const s of template.stamps || []) {
     const cfg = byId.get(s.stampConfigId)
     if (!cfg) continue
-    const img = dynamicOverride?.[cfg.id]?.base64 || cfg.imageBase64
     nameSet.add(cfg.name)
-    if (s.pageRule && pageCount > 0) {
-      for (const pageIndex of resolvePageRule(s.pageRule, pageCount)) {
-        stamps.push({ imageBase64: img, position: { ...s.position, pageIndex } })
+    const targetPages =
+      s.pageRule && pageCount > 0 ? resolvePageRule(s.pageRule, pageCount) : [s.position.pageIndex]
+    for (const pageIndex of targetPages) {
+      let img: string
+      if (cfg.dynamicSpec?.kind === 'pageNumber') {
+        const entry = dynamicOverride?.[`${cfg.id}@${pageIndex}`]
+        if (entry && !entry.base64) continue // skipFirst 跳过该页
+        img = entry?.base64 || cfg.imageBase64
+      } else {
+        img = dynamicOverride?.[cfg.id]?.base64 || cfg.imageBase64
       }
-    } else {
-      stamps.push({ imageBase64: img, position: s.position })
+      stamps.push({ imageBase64: img, position: { ...s.position, pageIndex } })
     }
   }
 
@@ -91,6 +97,8 @@ interface ProcessOneParams {
   dpi: 150 | 200 | 300
   certPath?: string
   certPassword?: string
+  signReason?: string
+  signLocation?: string
 }
 
 async function processSingleFile(params: ProcessOneParams): Promise<{
@@ -100,8 +108,21 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
   pageCount: number
   flattened: boolean
   signed: boolean
+  outputSha256: string
 }> {
-  const { inputPath, outputPath, template, stampConfigs, indexOffset, flatten, dpi, certPath, certPassword } = params
+  const {
+    inputPath,
+    outputPath,
+    template,
+    stampConfigs,
+    indexOffset,
+    flatten,
+    dpi,
+    certPath,
+    certPassword,
+    signReason,
+    signLocation,
+  } = params
   const meta = await pdfService.getPdfMeta(inputPath)
   const fileName = path.basename(inputPath)
   // 写入输出前预先计算源文件哈希，防止 inputPath === outputPath 原地覆写导致台账源哈希失真
@@ -115,16 +136,23 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
   const dynamicConfigs = stampConfigs.filter((c) => usedIds.has(c.id) && !!c.dynamicSpec)
   let dynamicOverride: Record<string, { base64: string; width: number; height: number }> | undefined
   if (dynamicConfigs.length > 0) {
-    dynamicOverride = await renderDynamicStampsHeadless(
-      dynamicConfigs.map((c) => ({ id: c.id, spec: c.dynamicSpec! })),
-      {
-        fileName,
-        pageCount: meta.pageCount,
-        sha256: sourceSha,
-        indexOffset,
-        date: new Date(),
+    const renderItems: Array<{ id: string; spec: NonNullable<StampConfig['dynamicSpec']>; pageIndex?: number }> = []
+    for (const c of dynamicConfigs) {
+      if (c.dynamicSpec?.kind === 'pageNumber') {
+        for (let p = 0; p < meta.pageCount; p++) {
+          renderItems.push({ id: `${c.id}@${p}`, spec: c.dynamicSpec, pageIndex: p })
+        }
+      } else {
+        renderItems.push({ id: c.id, spec: c.dynamicSpec! })
       }
-    )
+    }
+    dynamicOverride = await renderDynamicStampsHeadless(renderItems, {
+      fileName,
+      pageCount: meta.pageCount,
+      sha256: sourceSha,
+      indexOffset,
+      date: new Date(),
+    })
   }
 
   const { stamps, crossPageStamps, stampNames } = resolveTemplateItems(
@@ -171,12 +199,15 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
       pdfBytes,
       certPath,
       password: certPassword || '',
+      reason: signReason,
+      location: signLocation,
     })
     signed = true
   }
 
   await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
   await fs.promises.writeFile(outputPath, Buffer.from(pdfBytes))
+  const outputSha256 = (await hashFile(outputPath)) || ''
 
   await appendAuditRecordFromFile({
     source: 'cli',
@@ -199,6 +230,7 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
     pageCount: meta.pageCount,
     flattened: flatten,
     signed,
+    outputSha256,
   }
 }
 
@@ -222,6 +254,47 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
       true
     )
     return 2
+  }
+
+  if (parsed.mode === 'list-templates') {
+    const [templates, stampConfigs] = await Promise.all([
+      storageService.listTemplates(),
+      storageService.loadStamps(),
+    ])
+    const stampById = new Map(stampConfigs.map((s) => [s.id, s]))
+    const rows = templates.map((t) => {
+      const used = Array.from(
+        new Set([
+          ...(t.stamps || []).map((s) => s.stampConfigId),
+          ...(t.crossPageStamps || []).map((c) => c.stampConfigId),
+          ...(t.keywordRules || []).map((k) => k.stampConfigId),
+        ])
+      )
+      return {
+        id: t.id,
+        name: t.name,
+        isDefault: Boolean(t.isDefault),
+        stampCount: (t.stamps || []).length,
+        crossPageCount: (t.crossPageStamps || []).length,
+        keywordRuleCount: (t.keywordRules || []).length,
+        watermarked: Boolean(t.watermark?.enabled),
+        stamps: used.map((id) => {
+          const cfg = stampById.get(id)
+          return { id, name: cfg?.name || id, pinProtected: Boolean(cfg?.pinHash) }
+        }),
+      }
+    })
+    const text =
+      rows.length === 0
+        ? 'No saved templates found.'
+        : rows
+            .map(
+              (r) =>
+                `${r.id}\t${r.name}${r.isDefault ? ' [default]' : ''}\t(stamps=${r.stampCount}, cross=${r.crossPageCount}, kw=${r.keywordRuleCount})`
+            )
+            .join('\n')
+    writeOutput(parsed.json, { ok: true, total: rows.length, templates: rows }, text)
+    return 0
   }
 
   const templateRef = parsed.template!
@@ -269,6 +342,27 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
       if (!fs.existsSync(inputPath)) {
         throw new Error(`Input file not found: ${inputPath}`)
       }
+      if (parsed.dryRun) {
+        const meta = await pdfService.getPdfMeta(inputPath)
+        const plan = {
+          ok: true,
+          dryRun: true,
+          input: inputPath,
+          output: outputPath,
+          templateId: defaultTemplate.id,
+          template: defaultTemplate.name,
+          pageCount: meta.pageCount,
+          flatten: parsed.flatten,
+          dpi: parsed.dpi,
+          signed: Boolean(certPath),
+        }
+        writeOutput(
+          parsed.json,
+          plan,
+          `DRY-RUN: ${plan.input} -> ${plan.output} (${plan.pageCount} pages, template="${plan.template}", flatten=${plan.flatten}, signed=${plan.signed})`
+        )
+        return 0
+      }
       const res = await processSingleFile({
         inputPath,
         outputPath,
@@ -279,6 +373,8 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
         dpi: parsed.dpi,
         certPath,
         certPassword,
+        signReason: parsed.signReason,
+        signLocation: parsed.signLocation,
       })
       writeOutput(
         parsed.json,
@@ -302,22 +398,55 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
 
     const results: Array<Record<string, unknown>> = []
     let succeeded = 0
+    let skipped = 0
     let failed = 0
 
     const validTemplateIds = new Set(templates.map((t) => t.id))
+    const exists = (p: string) => fs.existsSync(p)
+
     for (let i = 0; i < pdfFiles.length; i++) {
       const fileName = pdfFiles[i]
       const inFile = path.join(inputDir, fileName)
-      const outFile = path.join(outputDir, fileName)
-      const matchedTplId =
+      const desiredOut = path.join(outputDir, fileName)
+      const resolvedOut = resolveConflictPath(desiredOut, parsed.conflictStrategy, exists)
+      const matchRes =
         routingRules.length > 0
-          ? matchTemplateByFileName(fileName, routingRules, defaultTemplate.id, validTemplateIds).templateId
-          : defaultTemplate.id
-      const tpl = templates.find((t) => t.id === matchedTplId) || defaultTemplate
+          ? matchTemplateByFileName(fileName, routingRules, defaultTemplate.id, validTemplateIds)
+          : { templateId: defaultTemplate.id, matchedRuleName: undefined }
+      const tpl = templates.find((t) => t.id === matchRes.templateId) || defaultTemplate
+
+      if (resolvedOut === null) {
+        skipped++
+        results.push({
+          ok: true,
+          skipped: true,
+          input: inFile,
+          output: desiredOut,
+          template: tpl.name,
+          reason: 'File already exists (conflict=skip)',
+        })
+        continue
+      }
+
+      if (parsed.dryRun) {
+        succeeded++
+        results.push({
+          ok: true,
+          dryRun: true,
+          input: inFile,
+          output: resolvedOut,
+          templateId: tpl.id,
+          template: tpl.name,
+          matchedRule: matchRes.matchedRuleName || null,
+          indexOffset: serialBase + i,
+        })
+        continue
+      }
+
       try {
         const res = await processSingleFile({
           inputPath: inFile,
-          outputPath: outFile,
+          outputPath: resolvedOut,
           template: tpl,
           stampConfigs,
           indexOffset: serialBase + i,
@@ -325,6 +454,8 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
           dpi: parsed.dpi,
           certPath,
           certPassword,
+          signReason: parsed.signReason,
+          signLocation: parsed.signLocation,
         })
         succeeded++
         results.push({ ok: true, ...res })
@@ -333,7 +464,7 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
         results.push({
           ok: false,
           input: inFile,
-          output: outFile,
+          output: resolvedOut,
           error: err instanceof Error ? err.message : String(err),
         })
       }
@@ -341,8 +472,10 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
 
     writeOutput(
       parsed.json,
-      { ok: failed === 0, total: pdfFiles.length, succeeded, failed, results },
-      `Batch complete: ${succeeded}/${pdfFiles.length} succeeded, ${failed} failed`
+      { ok: failed === 0, dryRun: parsed.dryRun, total: pdfFiles.length, succeeded, skipped, failed, results },
+      parsed.dryRun
+        ? `DRY-RUN batch: ${succeeded} planned, ${skipped} skipped (total ${pdfFiles.length})`
+        : `Batch complete: ${succeeded}/${pdfFiles.length} succeeded, ${skipped} skipped, ${failed} failed`
     )
     return failed === 0 ? 0 : 1
   } catch (err) {

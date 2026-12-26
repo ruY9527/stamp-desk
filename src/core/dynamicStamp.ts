@@ -9,6 +9,8 @@
  * - serial：前缀/后缀中的 {YYYY}{MM}{DD} 变量替换 + 按 padLength 补零递增。
  */
 
+import { formatPageNumberText, DEFAULT_PAGE_NUMBER_PATTERN, type PageNumberAlign } from './pageNumberStamp'
+
 /** 日期章边框样式（与 DateStampModal 的 ellipse 统一为 oval） */
 export type DynamicBorderStyle = 'none' | 'rect' | 'oval'
 
@@ -48,12 +50,32 @@ export interface DynamicSerialSpec {
   fontSize: number
 }
 
+/** 【FEAT-49】动态页码章规格 */
+export interface DynamicPageNumberSpec {
+  kind: 'pageNumber'
+  /** 页码格式模板，支持 {page} 与 {total} */
+  pattern: string
+  /** 起始页码（默认 1） */
+  startAt: number
+  /** 是否跳过首页（如封面不打页码） */
+  skipFirst: boolean
+  /** 水平对齐方式（用于快捷落位） */
+  align: PageNumberAlign
+  /** 边框样式 */
+  borderStyle: 'none' | 'rect'
+  /** 颜色 */
+  color: string
+  /** 字号 */
+  fontSize: number
+}
+
 /** 动态印章元数据（无此字段视为普通静态图片章） */
 export type DynamicStampSpec =
   | DynamicDateSpec
   | DynamicSerialSpec
   | DynamicTextSpec
   | DynamicQrSpec
+  | DynamicPageNumberSpec
 
 /** 【FEAT-26】自由文字批注章规格 */
 export interface DynamicTextSpec {
@@ -162,6 +184,18 @@ export const DEFAULT_DYNAMIC_QR_SPEC: DynamicQrSpec = {
   serialPadLength: 3,
 }
 
+/** 【FEAT-49】默认动态页码章规格 */
+export const DEFAULT_DYNAMIC_PAGE_NUMBER_SPEC: DynamicPageNumberSpec = {
+  kind: 'pageNumber',
+  pattern: DEFAULT_PAGE_NUMBER_PATTERN,
+  startAt: 1,
+  skipFirst: false,
+  align: 'center',
+  borderStyle: 'none',
+  color: '#374151',
+  fontSize: 28,
+}
+
 /** 【FEAT-26】解析自由文字章内容中的变量（{YYYY} {MM} {DD} {fileName}） */
 export function formatTextStampContent(
   text: string,
@@ -266,7 +300,8 @@ export function resolveDynamicStampText(
   spec: DynamicStampSpec,
   indexOffset = 0,
   date: Date = new Date(),
-  fileName?: string
+  fileName?: string,
+  pageInfo?: { pageIndex?: number; totalPages?: number }
 ): string {
   if (spec.kind === 'date') {
     return formatDynamicDate(spec.format, resolveDynamicDate(spec, date))
@@ -276,6 +311,15 @@ export function resolveDynamicStampText(
   }
   if (spec.kind === 'text') {
     return formatTextStampContent(spec.text, date, fileName)
+  }
+  if (spec.kind === 'pageNumber') {
+    return formatPageNumberText({
+      pattern: spec.pattern,
+      pageIndex: pageInfo?.pageIndex ?? 0,
+      totalPages: Math.max(1, pageInfo?.totalPages ?? 1),
+      startAt: spec.startAt,
+      skipFirst: spec.skipFirst,
+    })
   }
   return spec.contentTemplate
 }
@@ -309,6 +353,13 @@ export function isDynamicQrStamp(spec: DynamicStampSpec | undefined): spec is Dy
   return !!spec && spec.kind === 'qr'
 }
 
+/** 【FEAT-49】判断是否为动态页码章 */
+export function isDynamicPageNumberStamp(
+  spec: DynamicStampSpec | undefined
+): spec is DynamicPageNumberSpec {
+  return !!spec && spec.kind === 'pageNumber'
+}
+
 /** 动态章卡片徽标文本 */
 export function dynamicStampBadge(spec: DynamicStampSpec | undefined): string | null {
   if (!spec) return null
@@ -316,5 +367,6 @@ export function dynamicStampBadge(spec: DynamicStampSpec | undefined): string | 
   if (spec.kind === 'serial') return '动态编号'
   if (spec.kind === 'text') return '文字批注'
   if (spec.kind === 'qr') return '防伪码'
+  if (spec.kind === 'pageNumber') return '动态页码'
   return null
 }

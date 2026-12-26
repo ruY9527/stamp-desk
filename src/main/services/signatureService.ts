@@ -16,6 +16,7 @@ import { pdflibAddPlaceholder } from '@signpdf/placeholder-pdf-lib'
 import type { CertInfo, SignPdfParams, GenerateCertParams, PdfSignatureEntry, PdfVerifyReport } from '../../types'
 import { evaluateVerifyStatus } from '../../core/verifyStatus'
 import { findAuditBySha256 } from './auditService'
+import { loadTrustedCerts } from './storageService'
 
 /** node-forge 运行时要求 valueTagClass 为 asn1.Type.UTF8（@types/node-forge 类型声明为 asn1.Class） */
 const ASN1_UTF8_TAG = forge.asn1.Type.UTF8 as unknown as forge.asn1.Class
@@ -129,10 +130,10 @@ export async function signPdf(params: SignPdfParams): Promise<Uint8Array> {
     pdflibAddPlaceholder({
       pdfDoc,
       pdfPage: firstPage,
-      reason: 'StampDesk 电子盖章',
-      contactInfo: '',
+      reason: params.reason?.trim() || 'StampDesk 电子盖章',
+      contactInfo: params.contactInfo?.trim() || '',
       name: certInfo.subjectCN,
-      location: 'StampDesk',
+      location: params.location?.trim() || 'StampDesk',
       signingTime: new Date(),
     })
     const withPlaceholder = await pdfDoc.save()
@@ -326,6 +327,8 @@ export async function verifyPdfSignatures(filePath: string): Promise<PdfVerifyRe
   const blocks = extractPdfSignatureBlocks(pdfBuf)
   const signatures: PdfSignatureEntry[] = []
   const now = Date.now()
+  const trustedList = await loadTrustedCerts().catch(() => [])
+  const trustedFingerprints = new Set(trustedList.map((c) => c.fingerprintSha256.toLowerCase()))
 
   for (const blk of blocks) {
     const [b0, b1, b2, b3] = blk.byteRange
@@ -418,6 +421,21 @@ export async function verifyPdfSignatures(filePath: string): Promise<PdfVerifyRe
 
       // b0 必须从文档头部 0 开始才算完整受保护；且摘要与密码学公钥验签必须同时通过
       const integrityValid = b0 === 0 && digestValid && cryptoSigValid
+      let certFingerprintSha256: string | undefined
+      if (cert) {
+        try {
+          const certDer = Buffer.from(
+            forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes(),
+            'binary'
+          )
+          certFingerprintSha256 = createHash('sha256').update(certDer).digest('hex')
+        } catch {
+          certFingerprintSha256 = undefined
+        }
+      }
+      const isTrustedByLocalStore = Boolean(
+        certFingerprintSha256 && trustedFingerprints.has(certFingerprintSha256.toLowerCase())
+      )
 
       signatures.push({
         signerCN: subjectCN || '未知主体',
@@ -430,6 +448,8 @@ export async function verifyPdfSignatures(filePath: string): Promise<PdfVerifyRe
         coversWholeDocument,
         certNotExpired,
         isSelfSigned,
+        ...(certFingerprintSha256 ? { certFingerprintSha256 } : {}),
+        ...(isTrustedByLocalStore ? { isTrustedByLocalStore: true } : {}),
       })
     } catch {
       signatures.push({

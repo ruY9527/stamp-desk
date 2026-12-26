@@ -24,6 +24,8 @@ export interface DynamicRenderContext {
   sha256?: string
   /** PDF 总页数 */
   pageCount?: number
+  /** 当前页索引（0 基，供动态页码章 FEAT-49 使用） */
+  pageIndex?: number
   /** 批次序号偏移（0 基） */
   indexOffset?: number
   /** 求值日期（默认当天） */

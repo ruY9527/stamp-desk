@@ -359,3 +359,62 @@ export async function saveRoutingRules(
     return false
   }
 }
+
+/** 【FEAT-55】本机受信任证书白名单存储路径（仅存公钥指纹，不含私钥） */
+function getTrustedCertsPath(): string {
+  return path.join(app.getPath('userData'), 'trusted-certs.json')
+}
+
+/** 【FEAT-55】读取本机受信任证书白名单 */
+export async function loadTrustedCerts(): Promise<import('../../core/verifyStatus').TrustedCertEntry[]> {
+  try {
+    const content = await fs.readFile(getTrustedCertsPath(), 'utf-8')
+    const parsed = JSON.parse(content)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (item): item is import('../../core/verifyStatus').TrustedCertEntry =>
+        !!item &&
+        typeof item.fingerprintSha256 === 'string' &&
+        item.fingerprintSha256.length > 0 &&
+        typeof item.subjectCN === 'string'
+    )
+  } catch {
+    return []
+  }
+}
+
+/** 【FEAT-55】添加受信任证书指纹（按指纹去重并更新备注） */
+export async function addTrustedCert(
+  entry: Omit<import('../../core/verifyStatus').TrustedCertEntry, 'addedAt'>
+): Promise<import('../../core/verifyStatus').TrustedCertEntry[]> {
+  const filePath = getTrustedCertsPath()
+  return enqueuePathWrite(filePath, async () => {
+    const list = await loadTrustedCerts()
+    const fp = entry.fingerprintSha256.trim().toLowerCase()
+    if (!fp) return list
+    const nextItem: import('../../core/verifyStatus').TrustedCertEntry = {
+      fingerprintSha256: fp,
+      subjectCN: entry.subjectCN || '未知主体',
+      issuerCN: entry.issuerCN || '未知颁发机构',
+      ...(entry.note?.trim() ? { note: entry.note.trim() } : {}),
+      addedAt: Date.now(),
+    }
+    const next = [nextItem, ...list.filter((c) => c.fingerprintSha256.toLowerCase() !== fp)]
+    await atomicWriteFile(filePath, JSON.stringify(next, null, 2))
+    return next
+  })
+}
+
+/** 【FEAT-55】移除受信任证书指纹 */
+export async function removeTrustedCert(
+  fingerprintSha256: string
+): Promise<import('../../core/verifyStatus').TrustedCertEntry[]> {
+  const filePath = getTrustedCertsPath()
+  return enqueuePathWrite(filePath, async () => {
+    const list = await loadTrustedCerts()
+    const fp = fingerprintSha256.trim().toLowerCase()
+    const next = list.filter((c) => c.fingerprintSha256.toLowerCase() !== fp)
+    await atomicWriteFile(filePath, JSON.stringify(next, null, 2))
+    return next
+  })
+}

@@ -4,7 +4,7 @@
  * 以及热文件夹自动监控（FEAT-08/09/10）。
  */
 
-import { useState, useEffect, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useRef } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import {
   FolderOpen,
@@ -39,7 +39,10 @@ import { matchTemplateByFileName } from '../../../core/batchRouter'
 import type { BatchRoutingRule, RoutingMatchType } from '../../../core/batchRouter'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
-import { BatchPreviewModal } from './BatchPreviewModal'
+
+const BatchPreviewModal = lazy(() =>
+  import('./BatchPreviewModal').then((m) => ({ default: m.BatchPreviewModal }))
+)
 import { nextSerialStartNumber } from '../../../core/dynamicStamp'
 import { findLockedStampIds, collectTemplateStampIds } from '../../../core/pinGuard'
 import { useI18n } from '../hooks/useI18n'
@@ -88,12 +91,14 @@ export function BatchPanel() {
   const [signEnabled, setSignEnabled] = useState(false)
   const [certPath, setCertPath] = useState('')
   const [certPassword, setCertPassword] = useState('')
+  const [signReason, setSignReason] = useState('StampDesk 电子盖章')
+  const [signLocation, setSignLocation] = useState('StampDesk')
   const [certInfo, setCertInfo] = useState<CertInfo | null>(null)
   const [verifyingCert, setVerifyingCert] = useState(false)
   /** 【FEAT-17】渲染进程流水线的取消标志 */
   const cancelRef = useRef(false)
 
-  // 【FEAT-22】多热文件夹规则状态
+  // 【FEAT-22/56】多热文件夹规则状态 + safeStorage 自动签章
   const [watchExpanded, setWatchExpanded] = useState(false)
   const [rules, setRules] = useState<WatchRule[]>([])
   const [runningCount, setRunningCount] = useState(0)
@@ -101,6 +106,8 @@ export function BatchPanel() {
   /** 正在编辑的规则 ID（'new' 表示新建草稿） */
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
   const [draft, setDraft] = useState<WatchRule | null>(null)
+  const [draftCertPassword, setDraftCertPassword] = useState('')
+  const [safeStorageAvailable, setSafeStorageAvailable] = useState(false)
   const [watchBusy, setWatchBusy] = useState(false)
   /** 【FEAT-22/33】关闭窗口最小化到托盘 + 开机自启 */
   const [minimizeToTray, setMinimizeToTray] = useState(false)
@@ -112,6 +119,10 @@ export function BatchPanel() {
   const [previewTask, setPreviewTask] = useState<{ task: BatchTask; indexOffset: number } | null>(null)
 
   useEffect(() => {
+    void window.electronAPI
+      .isSafeStorageAvailable()
+      .then((ok) => setSafeStorageAvailable(ok))
+      .catch(() => setSafeStorageAvailable(false))
     return () => {
       if (routingSaveTimerRef.current !== null) {
         window.clearTimeout(routingSaveTimerRef.current)
@@ -224,10 +235,15 @@ export function BatchPanel() {
   } => {
     const allStamps: PageStamp[] = Object.values(pageStamps).flat()
     const wm = useStampStore.getState().watermark
-    const watermark =
-      wm.enabled && wm.text.trim()
-        ? { ...wm, tileImageBase64: wm.tileImageBase64 || renderWatermarkTile(wm) }
-        : undefined
+    const watermark = wm.enabled
+      ? wm.mode === 'image'
+        ? wm.imageBase64
+          ? { ...wm }
+          : undefined
+        : wm.text.trim()
+          ? { ...wm, tileImageBase64: wm.tileImageBase64 || renderWatermarkTile(wm) }
+          : undefined
+      : undefined
     return {
       stamps: resolveStamps(allStamps),
       crossPageStamps: resolveStampsForExport().crossPageStamps,
@@ -355,6 +371,7 @@ export function BatchPanel() {
   const handleNewRule = () => {
     setWatchExpanded(true)
     setEditingRuleId('new')
+    setDraftCertPassword('')
     setDraft({
       id: `rule_${Date.now()}`,
       name: '',
@@ -371,10 +388,11 @@ export function BatchPanel() {
   /** 【FEAT-22】编辑既有规则 */
   const handleEditRule = (rule: WatchRule) => {
     setEditingRuleId(rule.id)
+    setDraftCertPassword('')
     setDraft({ ...rule })
   }
 
-  /** 【FEAT-22】保存规则（输出目录留空时默认与监控目录相同；目录冲突由主进程统一校验） */
+  /** 【FEAT-22/56】保存规则（输出目录留空时默认与监控目录相同；P12 口令经 safeStorage 加密后保存） */
   const handleSaveRule = async () => {
     if (!draft) return
     if (!draft.watchDir) {
@@ -385,17 +403,43 @@ export function BatchPanel() {
       toast.warning('请先创建并关联一个模板，用于自动盖章')
       return
     }
+    let encryptedCertPassword = draft.encryptedCertPassword
+    if (draft.signEnabled) {
+      if (!draft.certPath) {
+        toast.warning('已开启自动 P12 签名，请先选择证书文件')
+        return
+      }
+      if (!safeStorageAvailable) {
+        toast.warning('当前系统不支持 safeStorage 安全密钥托管，无法启用热文件夹自动签名')
+        return
+      }
+      if (draftCertPassword || !encryptedCertPassword) {
+        try {
+          await window.electronAPI.verifyCert(draft.certPath, draftCertPassword)
+          encryptedCertPassword = draftCertPassword
+            ? await window.electronAPI.encryptSecret(draftCertPassword)
+            : undefined
+        } catch (err) {
+          toast.error('热文件夹证书验证失败：' + (err instanceof Error ? err.message : '密码错误或证书无效'))
+          return
+        }
+      }
+    } else {
+      encryptedCertPassword = undefined
+    }
     const resolvedOutputDir = draft.outputDir?.trim() || draft.watchDir
     setWatchBusy(true)
     try {
       const list = await window.electronAPI.saveWatchRule({
         ...draft,
+        encryptedCertPassword,
         outputDir: resolvedOutputDir,
         name: draft.name.trim() || `${draft.watchDir.split(/[\\/]/).filter(Boolean).pop() || '热文件夹'} 自动盖章`,
       })
       setRules(list)
       setEditingRuleId(null)
       setDraft(null)
+      setDraftCertPassword('')
       toast.success('规则已保存')
       void refreshRules()
     } catch (err) {
@@ -588,6 +632,8 @@ export function BatchPanel() {
               pdfBytes: bytes,
               certPath,
               password: certPassword,
+              reason: signReason.trim() || undefined,
+              location: signLocation.trim() || undefined,
             })
             if (cancelRef.current) {
               cancelledCount++
@@ -716,7 +762,10 @@ export function BatchPanel() {
         (tpl.stamps.length > 0 ||
           (tpl.crossPageStamps?.length || 0) > 0 ||
           (tpl.keywordRules?.length || 0) > 0 ||
-          Boolean(tpl.watermark?.enabled && tpl.watermark.text.trim()))
+          Boolean(
+            tpl.watermark?.enabled &&
+              (tpl.watermark.mode === 'image' ? tpl.watermark.imageBase64 : tpl.watermark.text.trim())
+          ))
       if (tpl && tplHasContent) {
         for (const id of collectTemplateStampIds(tpl)) referencedIds.add(id)
       } else {
@@ -748,7 +797,10 @@ export function BatchPanel() {
         (tpl.stamps.length > 0 ||
           (tpl.crossPageStamps?.length || 0) > 0 ||
           (tpl.keywordRules?.length || 0) > 0 ||
-          Boolean(tpl.watermark?.enabled && tpl.watermark.text.trim()))
+          Boolean(
+            tpl.watermark?.enabled &&
+              (tpl.watermark.mode === 'image' ? tpl.watermark.imageBase64 : tpl.watermark.text.trim())
+          ))
 
       // 检查该任务实际用到的印章是否含二维码章，按需计算源文件 SHA-256
       const candidateIds = new Set<string>()
@@ -909,7 +961,13 @@ export function BatchPanel() {
       } else {
         const security: BatchSecurityOptions | undefined =
           signEnabled && certInfo && certPath
-            ? { signEnabled: true, certPath, certPassword }
+            ? {
+                signEnabled: true,
+                certPath,
+                certPassword,
+                signReason: signReason.trim() || undefined,
+                signLocation: signLocation.trim() || undefined,
+              }
             : undefined
         const results = await window.electronAPI.batchProcess(tasksWithStamps, {
           outputOptions,
@@ -968,6 +1026,7 @@ export function BatchPanel() {
 
   const pendingCount = batchTasks.filter((t) => t.status === 'pending').length
   const completedCount = batchTasks.filter((t) => t.status === 'completed').length
+  const failedCount = batchTasks.filter((t) => t.status === 'failed' || t.status === 'cancelled').length
 
   return (
     <div className="bg-white dark:bg-card border-t border-gray-200 dark:border-border">
@@ -977,7 +1036,7 @@ export function BatchPanel() {
         onClick={() => setExpanded(!expanded)}
       >
         <div className="flex items-center gap-2">
-          <span className="text-sm font-medium">批量处理</span>
+          <span className="text-sm font-medium">{t('batch.title')}</span>
           {batchTasks.length > 0 && (
             <span className="text-xs text-gray-400">
               {completedCount}/{batchTasks.length} 完成
@@ -992,7 +1051,7 @@ export function BatchPanel() {
             }}
             className="px-2 py-1 text-xs border rounded hover:bg-gray-50 flex items-center gap-1"
           >
-            <Play size={12} /> 添加文件
+            <Play size={12} /> {t('batch.addFiles')}
           </button>
           <button
             onClick={(e) => {
@@ -1002,10 +1061,22 @@ export function BatchPanel() {
             className="px-2 py-1 text-xs border rounded hover:bg-gray-50 flex items-center gap-1"
             title="递归导入文件夹下所有 PDF"
           >
-            <FolderOpen size={12} /> 导入文件夹
+            <FolderOpen size={12} /> {t('batch.addFolder')}
           </button>
           {batchTasks.length > 0 && (
             <>
+              {failedCount > 0 && !processing && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleRetryFailed()
+                  }}
+                  className="px-2 py-1 text-xs border border-amber-300 text-amber-700 dark:text-amber-300 rounded hover:bg-amber-50 flex items-center gap-1"
+                  title="一键重置所有失败/已取消任务为待处理"
+                >
+                  <RotateCcw size={12} /> {t('batch.retryFailed', { count: failedCount })}
+                </button>
+              )}
               <button
                 onClick={(e) => {
                   e.stopPropagation()
@@ -1189,9 +1260,25 @@ export function BatchPanel() {
                         {verifyingCert ? <Loader2 size={11} className="animate-spin" /> : '验证证书'}
                       </button>
                       {certInfo && (
-                        <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                          {certInfo.subjectCN} · 有效至 {new Date(certInfo.validTo).toLocaleDateString()}
-                        </span>
+                        <>
+                          <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                            {certInfo.subjectCN} · 有效至 {new Date(certInfo.validTo).toLocaleDateString()}
+                          </span>
+                          <input
+                            value={signReason}
+                            onChange={(e) => setSignReason(e.target.value)}
+                            placeholder="签署原因"
+                            disabled={processing}
+                            className="px-2 py-0.5 text-[11px] border rounded w-32 dark:bg-secondary dark:border-border"
+                          />
+                          <input
+                            value={signLocation}
+                            onChange={(e) => setSignLocation(e.target.value)}
+                            placeholder="签署地点"
+                            disabled={processing}
+                            className="px-2 py-0.5 text-[11px] border rounded w-24 dark:bg-secondary dark:border-border"
+                          />
+                        </>
                       )}
                       {!certInfo && (
                         <span className="text-[11px] text-gray-400">未验证前不会附加签名</span>
@@ -1576,6 +1663,7 @@ export function BatchPanel() {
                       {templates.find((t) => t.id === rule.templateId)?.name || '（已删除）'}
                       {rule.moveToProcessed ? ' · 移入 processed/' : ''}
                       {rule.flatten ? ` · 扁平化 ${rule.flattenDpi || 200}DPI` : ''}
+                      {rule.signEnabled && rule.certPath ? ' · P12自动签章' : ''}
                       {rule.includePattern ? ` · 含 ${rule.includePattern}` : ''}
                     </div>
                   </div>
@@ -1732,7 +1820,50 @@ export function BatchPanel() {
                         />
                         桌面通知
                       </label>
+                      <label className="flex items-center gap-1" title="通过系统钥匙串/DPAPI 安全加密托管 P12 证书口令">
+                        <input
+                          type="checkbox"
+                          checked={!!draft.signEnabled}
+                          disabled={!safeStorageAvailable}
+                          onChange={(e) => setDraft({ ...draft, signEnabled: e.target.checked })}
+                        />
+                        自动 P12 签名{!safeStorageAvailable ? '（系统不支持 safeStorage）' : ''}
+                      </label>
                     </div>
+                    {draft.signEnabled && (
+                      <div className="pl-16 flex items-center gap-2 flex-wrap text-[11px]">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const p = await window.electronAPI.selectCert()
+                            if (p) setDraft({ ...draft, certPath: p, encryptedCertPassword: undefined })
+                          }}
+                          className="px-2 py-0.5 border rounded hover:bg-gray-50 dark:border-border flex items-center gap-1"
+                        >
+                          <FileSearch size={11} />
+                          {draft.certPath ? draft.certPath.split(/[/\\]/).pop() : '选择 P12 证书'}
+                        </button>
+                        <input
+                          type="password"
+                          value={draftCertPassword}
+                          onChange={(e) => setDraftCertPassword(e.target.value)}
+                          placeholder={draft.encryptedCertPassword ? '已安全托管（留空保持不变）' : '输入证书密码'}
+                          className="px-2 py-0.5 border rounded w-40 dark:bg-secondary dark:border-border"
+                        />
+                        <input
+                          value={draft.signReason || ''}
+                          onChange={(e) => setDraft({ ...draft, signReason: e.target.value })}
+                          placeholder="签署原因（可选）"
+                          className="px-2 py-0.5 border rounded w-28 dark:bg-secondary dark:border-border"
+                        />
+                        <input
+                          value={draft.signLocation || ''}
+                          onChange={(e) => setDraft({ ...draft, signLocation: e.target.value })}
+                          placeholder="地点（可选）"
+                          className="px-2 py-0.5 border rounded w-24 dark:bg-secondary dark:border-border"
+                        />
+                      </div>
+                    )}
                     <div className="flex justify-end gap-2 pt-0.5">
                       <button
                         onClick={() => {
@@ -1802,13 +1933,15 @@ export function BatchPanel() {
         </div>
       )}
       {/* 【FEAT-28】批量任务抽样可视化预检弹窗 */}
-      {previewTask && (
-        <BatchPreviewModal
-          task={previewTask.task}
-          indexOffset={previewTask.indexOffset}
-          onClose={() => setPreviewTask(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {previewTask && (
+          <BatchPreviewModal
+            task={previewTask.task}
+            indexOffset={previewTask.indexOffset}
+            onClose={() => setPreviewTask(null)}
+          />
+        )}
+      </Suspense>
     </div>
   )
 }

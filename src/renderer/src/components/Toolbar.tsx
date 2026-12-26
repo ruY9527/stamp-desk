@@ -3,7 +3,7 @@
  * 提供PDF选择、缩放、页面导航、模板管理等功能
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
@@ -39,11 +39,21 @@ import { resolvePageRule } from '../../../core/pageRules'
 import { findLockedStampIds } from '../../../core/pinGuard'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
-import { ExportOptionsModal } from './ExportOptionsModal'
-import { AuditLedgerModal } from './AuditLedgerModal'
-import { ShortcutsModal } from './ShortcutsModal'
-import { TextStampModal } from './TextStampModal'
-import { VerifyPdfModal } from './VerifyPdfModal'
+const ExportOptionsModal = lazy(() =>
+  import('./ExportOptionsModal').then((m) => ({ default: m.ExportOptionsModal }))
+)
+const AuditLedgerModal = lazy(() =>
+  import('./AuditLedgerModal').then((m) => ({ default: m.AuditLedgerModal }))
+)
+const ShortcutsModal = lazy(() =>
+  import('./ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+)
+const TextStampModal = lazy(() =>
+  import('./TextStampModal').then((m) => ({ default: m.TextStampModal }))
+)
+const VerifyPdfModal = lazy(() =>
+  import('./VerifyPdfModal').then((m) => ({ default: m.VerifyPdfModal }))
+)
 import { useTheme } from '../hooks/useTheme'
 import { useI18n } from '../hooks/useI18n'
 import type { ThemeMode } from '../hooks/useTheme'
@@ -83,12 +93,17 @@ export function resolveStampsForExport(
   for (const stampsOfPage of Object.values(pageStamps)) {
     for (const stamp of stampsOfPage) {
       const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
-      if (config) {
-        stamps.push({
-          imageBase64: resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64,
-          position: stamp.position,
-        })
+      if (!config) continue
+      const pageCtx: DynamicRenderContext = {
+        ...mergedCtx,
+        pageIndex: stamp.position.pageIndex,
       }
+      const resolved = resolveStampImage(config, indexOffset, date, pageCtx)
+      if (!resolved.imageBase64) continue // 如页码章 skipFirst 跳过首页
+      stamps.push({
+        imageBase64: resolved.imageBase64,
+        position: stamp.position,
+      })
     }
   }
 
@@ -141,16 +156,23 @@ export function resolveTemplateForExport(
   for (const stamp of template.stamps) {
     const config = stampConfigs.find((c) => c.id === stamp.stampConfigId)
     if (!config) continue
-    const imageBase64 = resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64
-    if (stamp.pageRule && pageCount && pageCount > 0) {
-      for (const pageIndex of resolvePageRule(stamp.pageRule, pageCount)) {
-        stamps.push({
-          imageBase64,
-          position: { ...stamp.position, pageIndex },
-        })
-      }
-    } else {
-      stamps.push({ imageBase64, position: stamp.position })
+    const targetPages =
+      stamp.pageRule && pageCount && pageCount > 0
+        ? resolvePageRule(stamp.pageRule, pageCount)
+        : [stamp.position.pageIndex]
+    const isPerPage = config.dynamicSpec?.kind === 'pageNumber'
+    const sharedImg = isPerPage
+      ? ''
+      : resolveStampImage(config, indexOffset, date, mergedCtx).imageBase64
+    for (const pageIndex of targetPages) {
+      const imageBase64 = isPerPage
+        ? resolveStampImage(config, indexOffset, date, { ...mergedCtx, pageIndex }).imageBase64
+        : sharedImg
+      if (!imageBase64) continue
+      stamps.push({
+        imageBase64,
+        position: { ...stamp.position, pageIndex },
+      })
     }
   }
   const crossPageStamps: CrossPageStampInput[] = []
@@ -171,13 +193,20 @@ export function resolveTemplateForExport(
       })
     }
   }
-  const watermark =
-    template.watermark?.enabled && template.watermark.text.trim()
-      ? {
-          ...template.watermark,
-          tileImageBase64: template.watermark.tileImageBase64 || renderWatermarkTile(template.watermark),
-        }
-      : undefined
+  const isImageWm = template.watermark?.mode === 'image'
+  const watermark = template.watermark?.enabled
+    ? isImageWm
+      ? template.watermark.imageBase64
+        ? { ...template.watermark }
+        : undefined
+      : template.watermark.text.trim()
+        ? {
+            ...template.watermark,
+            tileImageBase64:
+              template.watermark.tileImageBase64 || renderWatermarkTile(template.watermark),
+          }
+        : undefined
+    : undefined
   return { stamps, crossPageStamps, watermark }
 }
 
@@ -682,54 +711,56 @@ export function Toolbar() {
         )}
       </div>
 
-      {/* 【FEAT-12/13/14】导出选项弹窗 */}
-      {showExportOptions && <ExportOptionsModal onClose={() => setShowExportOptions(false)} />}
-      {/* 【FEAT-15】快捷键速查弹窗 */}
-      <ShortcutsModal open={showShortcuts} onOpenChange={setShowShortcuts} />
-      {/* 【FEAT-23】签章台账弹窗 */}
-      {showAudit && <AuditLedgerModal onClose={() => setShowAudit(false)} />}
-      {/* 【FEAT-32】签章与台账一键核验器 */}
-      {showVerify && <VerifyPdfModal onClose={() => setShowVerify(false)} />}
-      {/* 【FEAT-26】自由文字批注章弹窗 */}
-      {showTextStamp && (
-        <TextStampModal
-          onClose={() => setShowTextStamp(false)}
-          onPlace={({ base64, width, height, spec }) => {
-            const store = useStampStore.getState()
-            const cfgId = generateId()
-            store.addStampConfig({
-              id: cfgId,
-              name: dynamicStampName(spec),
-              imageBase64: base64,
-              mimeType: 'image/png',
-              defaultWidth: width,
-              defaultHeight: height,
-              category: '文字',
-              createdAt: Date.now(),
-              dynamicSpec: spec,
-              renderedAt: Date.now(),
-            })
-            const normW = 0.24
-            const aspect = height / Math.max(1, width)
-            const pageAspect =
-              store.currentPageSizePt.widthPt / Math.max(1, store.currentPageSizePt.heightPt)
-            const normH = Math.min(0.4, normW * aspect * pageAspect)
-            store.placeStamp(store.currentPage, {
-              stampConfigId: cfgId,
-              position: {
-                x: (1 - normW) / 2,
-                y: (1 - normH) / 2,
-                width: normW,
-                height: normH,
-                rotation: 0,
-                pageIndex: store.currentPage,
-                opacity: 1,
-                blendMode: 'multiply',
-              },
-            })
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {/* 【FEAT-12/13/14】导出选项弹窗 */}
+        {showExportOptions && <ExportOptionsModal onClose={() => setShowExportOptions(false)} />}
+        {/* 【FEAT-15】快捷键速查弹窗 */}
+        {showShortcuts && <ShortcutsModal open={showShortcuts} onOpenChange={setShowShortcuts} />}
+        {/* 【FEAT-23】签章台账弹窗 */}
+        {showAudit && <AuditLedgerModal onClose={() => setShowAudit(false)} />}
+        {/* 【FEAT-32】签章与台账一键核验器 */}
+        {showVerify && <VerifyPdfModal onClose={() => setShowVerify(false)} />}
+        {/* 【FEAT-26】自由文字批注章弹窗 */}
+        {showTextStamp && (
+          <TextStampModal
+            onClose={() => setShowTextStamp(false)}
+            onPlace={({ base64, width, height, spec }) => {
+              const store = useStampStore.getState()
+              const cfgId = generateId()
+              store.addStampConfig({
+                id: cfgId,
+                name: dynamicStampName(spec),
+                imageBase64: base64,
+                mimeType: 'image/png',
+                defaultWidth: width,
+                defaultHeight: height,
+                category: '文字',
+                createdAt: Date.now(),
+                dynamicSpec: spec,
+                renderedAt: Date.now(),
+              })
+              const normW = 0.24
+              const aspect = height / Math.max(1, width)
+              const pageAspect =
+                store.currentPageSizePt.widthPt / Math.max(1, store.currentPageSizePt.heightPt)
+              const normH = Math.min(0.4, normW * aspect * pageAspect)
+              store.placeStamp(store.currentPage, {
+                stampConfigId: cfgId,
+                position: {
+                  x: (1 - normW) / 2,
+                  y: (1 - normH) / 2,
+                  width: normW,
+                  height: normH,
+                  rotation: 0,
+                  pageIndex: store.currentPage,
+                  opacity: 1,
+                  blendMode: 'multiply',
+                },
+              })
+            }}
+          />
+        )}
+      </Suspense>
     </div>
 
     {/* 【FEAT-19】模板编辑横幅：更新原模板 / 另存为新模板 / 退出编辑 */}

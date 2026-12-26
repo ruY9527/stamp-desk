@@ -269,6 +269,18 @@ export function renderDynamicStamp(
   if (spec.kind === 'qr') {
     return drawQrStampToPng(spec, mergedCtx)
   }
+  if (spec.kind === 'pageNumber') {
+    const text = resolveDynamicStampText(spec, 0, mergedCtx.date ?? new Date(), mergedCtx.fileName, {
+      pageIndex: mergedCtx.pageIndex ?? 0,
+      totalPages: mergedCtx.pageCount ?? 1,
+    })
+    if (!text) return { base64: '', width: 0, height: 0, text: '' }
+    return drawStampTextToPng(text, {
+      borderStyle: spec.borderStyle,
+      color: spec.color,
+      fontSize: spec.fontSize,
+    })
+  }
   const text = resolveDynamicStampText(spec, mergedCtx.indexOffset ?? 0, mergedCtx.date ?? new Date())
   return drawStampTextToPng(text, {
     borderStyle: spec.borderStyle,
@@ -291,7 +303,10 @@ export function previewDynamicStampText(
       date: ctxData?.date ?? date,
     })
   }
-  return resolveDynamicStampText(spec, indexOffset, date, ctxData?.fileName)
+  return resolveDynamicStampText(spec, indexOffset, date, ctxData?.fileName, {
+    pageIndex: ctxData?.pageIndex,
+    totalPages: ctxData?.pageCount,
+  })
 }
 
 /** 数据源：静态章直接用缓存图，动态章按需重绘 */
@@ -313,6 +328,10 @@ export function resolveStampImage(
   if (!config.dynamicSpec) return { imageBase64: config.imageBase64, dynamic: false }
   try {
     const rendered = renderDynamicStamp(config.dynamicSpec, indexOffset, date, ctxData)
+    // 页码章在 skipFirst 跳过首页时显式返回空字符串，调用方据此跳过落章
+    if (config.dynamicSpec.kind === 'pageNumber') {
+      return { imageBase64: rendered.base64, dynamic: true }
+    }
     if (!rendered.base64) return { imageBase64: config.imageBase64, dynamic: false }
     return { imageBase64: rendered.base64, dynamic: true }
   } catch {
@@ -332,6 +351,9 @@ export function dynamicStampName(spec: DynamicStampSpec, date: Date = new Date()
   if (spec.kind === 'text') {
     const firstLine = (spec.text || '文字批注').split(/\r?\n/)[0].slice(0, 12)
     return `文字_${firstLine}`
+  }
+  if (spec.kind === 'pageNumber') {
+    return `页码章_${spec.pattern || '第 {page} 页'}`.slice(0, 24)
   }
   return `防伪二维码章`
 }

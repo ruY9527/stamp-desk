@@ -29,7 +29,7 @@ type HeadlessJob =
   | {
       id: string
       type: 'renderDynamicStamps'
-      items: Array<{ id: string; spec: DynamicStampSpec }>
+      items: Array<{ id: string; spec: DynamicStampSpec; pageIndex?: number }>
       ctx: DynamicRenderContext
     }
   | {
@@ -74,7 +74,9 @@ async function handleJob(job: HeadlessJob): Promise<unknown> {
       date: job.ctx.date ? new Date(job.ctx.date) : new Date(),
     }
     for (const item of job.items) {
-      const rendered = renderDynamicStamp(item.spec, ctx.indexOffset ?? 0, ctx.date, ctx)
+      const itemCtx: DynamicRenderContext =
+        item.pageIndex !== undefined ? { ...ctx, pageIndex: item.pageIndex } : ctx
+      const rendered = renderDynamicStamp(item.spec, itemCtx.indexOffset ?? 0, itemCtx.date, itemCtx)
       map[item.id] = { base64: rendered.base64, width: rendered.width, height: rendered.height }
     }
     return map

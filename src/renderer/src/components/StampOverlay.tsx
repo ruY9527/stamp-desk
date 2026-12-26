@@ -9,12 +9,13 @@
  * - 选中时浮动工具条（透明度/旋转输入）在 PropertyBar 单独组件呈现
  */
 
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useMemo, useState, useRef } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { Rnd } from 'react-rnd'
 import { RotateCw, X, Lock } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { toImageDataUrl } from '../utils/file'
+import { renderDynamicStamp } from '../utils/dynamicStampDraw'
 import { clamp } from '../utils/coordinate'
 import { resolveSnap, type SnapLine } from '../utils/alignment'
 import { isStampPinProtected } from '../../../core/stampPin'
@@ -54,6 +55,21 @@ export function StampOverlay({
   const selectedPlacedStampIds = useStampStore((s) => s.selectedPlacedStampIds)
   const pageStamps = useStampStore((s) => s.pageStamps)
   const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
+  const totalPages = useStampStore((s) => s.pdfFile?.pageCount || 1)
+
+  const livePageNumberImg = useMemo(() => {
+    if (stampConfig.dynamicSpec?.kind !== 'pageNumber') return null
+    return renderDynamicStamp(stampConfig.dynamicSpec, 0, new Date(), {
+      pageIndex,
+      pageCount: totalPages,
+    })
+  }, [stampConfig.dynamicSpec, pageIndex, totalPages])
+  const pageNumberSkippedHere = Boolean(livePageNumberImg && !livePageNumberImg.base64)
+  const displaySrc = livePageNumberImg
+    ? livePageNumberImg.base64
+      ? `data:image/png;base64,${livePageNumberImg.base64}`
+      : ''
+    : toImageDataUrl(stampConfig.imageBase64, stampConfig.mimeType)
 
   const selected = selectedPlacedStampIds.includes(stamp.id)
   const isLocked = !!stamp.position.locked
@@ -235,17 +251,23 @@ export function StampOverlay({
       >
         {/* 印章图片（拖拽区域）：使用真实 MIME 类型，object-fill 确保与导出尺寸一致（BUG-03/07） */}
         <div className={`stamp-drag-handle w-full h-full ${isLocked ? 'cursor-default' : 'cursor-move'}`}>
-          <img
-            src={toImageDataUrl(stampConfig.imageBase64, stampConfig.mimeType)}
-            alt={stampConfig.name}
-            className="w-full h-full object-fill pointer-events-none"
-            style={{
-              transform: `rotate(${displayRotation}deg)`,
-              // BUG-11：使用印章自身透明度，默认 1
-              opacity: stamp.position.opacity ?? 1,
-            }}
-            draggable={false}
-          />
+          {pageNumberSkippedHere ? (
+            <div className="w-full h-full flex items-center justify-center border border-dashed border-indigo-400 bg-indigo-50/60 dark:bg-indigo-950/40 rounded text-[10px] text-indigo-600 dark:text-indigo-300 select-none pointer-events-none">
+              首页跳过页码
+            </div>
+          ) : (
+            <img
+              src={displaySrc}
+              alt={stampConfig.name}
+              className="w-full h-full object-fill pointer-events-none"
+              style={{
+                transform: `rotate(${displayRotation}deg)`,
+                // BUG-11：使用印章自身透明度，默认 1
+                opacity: stamp.position.opacity ?? 1,
+              }}
+              draggable={false}
+            />
+          )}
         </div>
 
         {/* 【FEAT-25】锁定标识角标 */}

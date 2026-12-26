@@ -47,6 +47,10 @@ export interface AuditRecord {
   status: 'success' | 'failed'
   /** 失败原因 */
   error?: string
+  /** 【FEAT-64】前一条台账的哈希（防篡改哈希链） */
+  prevHash?: string
+  /** 【FEAT-64】当前台账条目的 SHA-256 链式摘要 */
+  entryHash?: string
 }
 
 /** 台账查询条件 */

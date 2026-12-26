@@ -321,6 +321,24 @@ const electronAPI: ElectronAPI = {
   encryptSecret: (plainText: string) =>
     ipcRenderer.invoke(IpcChannels.ENCRYPT_SECRET, plainText) as Promise<string>,
 
+  /** 【FEAT-61】印章组合预设 */
+  listStampGroups: () =>
+    ipcRenderer.invoke(IpcChannels.LIST_STAMP_GROUPS) as Promise<
+      import('../core/stampGroup').StampGroup[]
+    >,
+  saveStampGroups: (groups) =>
+    ipcRenderer.invoke(IpcChannels.SAVE_STAMP_GROUPS, groups) as Promise<boolean>,
+
+  /** 【FEAT-65】热文件夹 failed/ 隔离队列查看、重投、清空 */
+  listWatchFailed: (ruleId: string) =>
+    ipcRenderer.invoke(IpcChannels.LIST_WATCH_FAILED, ruleId) as Promise<
+      import('../types').WatchFailedFile[]
+    >,
+  requeueWatchFailed: (ruleId: string, fileName: string) =>
+    ipcRenderer.invoke(IpcChannels.REQUEUE_WATCH_FAILED, ruleId, fileName) as Promise<boolean>,
+  clearWatchFailed: (ruleId: string) =>
+    ipcRenderer.invoke(IpcChannels.CLEAR_WATCH_FAILED, ruleId) as Promise<number>,
+
   /** 监听批量处理进度，返回取消订阅函数 */
   onBatchProgress: (callback: (progress: BatchProgress) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: BatchProgress) => {

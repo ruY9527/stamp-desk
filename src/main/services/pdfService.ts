@@ -13,12 +13,21 @@
 import { nativeImage } from 'electron'
 import fs from 'fs'
 import path from 'path'
-import { PDFDocument, PDFImage, PDFPage, BlendMode, degrees } from 'pdf-lib'
+import { PDFDocument, PDFImage, PDFPage, BlendMode, degrees, rgb } from 'pdf-lib'
 // 【FEAT-01/16】复用 src/core 纯函数：骑缝章区间解析、旋转中心数学（单测共用）
 import { resolveCrossPageIndices } from '../../core/pdfMath'
 import type { CrossPageRangeInput } from '../../core/pdfMath'
-// 【FEAT-12/13】扁平化与水印类型
-import type { WatermarkConfig, FlattenPage, PdfPageOp, ImageToPdfMode, BatchSecurityOptions, StampBlendMode } from '../../types'
+import { buildSanitizedMetadata } from '../../core/pdfMetadata'
+// 【FEAT-12/13/60】扁平化、水印与涂黑脱敏类型
+import type {
+  WatermarkConfig,
+  FlattenPage,
+  PdfPageOp,
+  ImageToPdfMode,
+  BatchSecurityOptions,
+  StampBlendMode,
+  RedactionBox,
+} from '../../types'
 // 【FEAT-08/09】复用输出策略纯函数：文件名模板 / 冲突策略
 import { buildOutputPath, resolveConflictPath } from '../../core/batchOutput'
 import type { BatchOutputOptions } from '../../core/batchOutput'
@@ -570,21 +579,61 @@ export interface StampResult {
   pdfBytes: Uint8Array
 }
 
+/** 【FEAT-59】清理 PDF 文档敏感元数据（Author / Subject / Keywords / Creator） */
+function applyMetadataStrip(pdfDoc: PDFDocument, enabled?: boolean): void {
+  if (!enabled) return
+  const meta = buildSanitizedMetadata({ stripMetadata: true })
+  pdfDoc.setTitle(meta.title)
+  pdfDoc.setAuthor(meta.author)
+  pdfDoc.setSubject(meta.subject)
+  pdfDoc.setKeywords(meta.keywords)
+  pdfDoc.setCreator(meta.creator)
+  pdfDoc.setProducer(meta.producer)
+}
+
+/** 【FEAT-60】绘制敏感信息涂黑/涂白脱敏遮罩（在印章图层之下，与 CropBox / Rotate 对齐） */
+function applyRedactions(pages: ReturnType<PDFDocument['getPages']>, redactions?: RedactionBox[]): void {
+  if (!redactions || redactions.length === 0) return
+  for (const box of redactions) {
+    const page = pages[box.pageIndex]
+    if (!page) continue
+    const { width: vw, height: vh } = getVisualPageSize(page)
+    const drawParams = visualRectToDrawParams(
+      {
+        xLeft: box.x * vw,
+        yTop: box.y * vh,
+        width: box.width * vw,
+        height: box.height * vh,
+        rotation: 0,
+      },
+      page
+    )
+    const color = box.color === '#ffffff' ? rgb(1, 1, 1) : rgb(0, 0, 0)
+    page.drawRectangle({
+      x: drawParams.x,
+      y: drawParams.y,
+      width: drawParams.width,
+      height: drawParams.height,
+      rotate: drawParams.rotate,
+      color,
+      opacity: 1,
+    })
+  }
+}
+
 /**
- * 对单个 PDF 执行盖章（普通印章 + 骑缝章）
- * @param filePath PDF 源路径
- * @param stamps 普通印章列表
- * @param crossPageStamps 骑缝章列表
+ * 对单个 PDF 执行盖章（普通印章 + 骑缝章 + 水印 + 脱敏 + 元数据清理）
  */
 export async function stampPdfFile(
   filePath: string,
   stamps: StampDrawItem[],
   crossPageStamps: CrossPageDrawItem[] = [],
-  watermark?: WatermarkConfig
+  watermark?: WatermarkConfig,
+  extra?: { redactions?: RedactionBox[]; stripMetadata?: boolean }
 ): Promise<Uint8Array> {
   const { readFile } = await import('fs/promises')
   const buffer = await readFile(filePath)
-  return stampPdfBytes(buffer, stamps, crossPageStamps, watermark)
+  return stampPdfBytes(buffer, stamps, crossPageStamps, watermark, extra)
 }
 
 /**
@@ -595,32 +644,34 @@ export async function stampPdfBytes(
   buffer: Uint8Array,
   stamps: StampDrawItem[],
   crossPageStamps: CrossPageDrawItem[] = [],
-  watermark?: WatermarkConfig
+  watermark?: WatermarkConfig,
+  extra?: { redactions?: RedactionBox[]; stripMetadata?: boolean }
 ): Promise<Uint8Array> {
   const pdfDoc = await loadPdfDocument(Buffer.from(buffer))
   const ctx: PdfWorkContext = { pdfDoc, imageCache: new Map() }
   const pages = pdfDoc.getPages()
 
+  // 【FEAT-60】脱敏遮罩先于印章绘制，避免误盖印章
+  applyRedactions(pages, extra?.redactions)
   await applyStamps(ctx, pages, stamps)
   await applyCrossPageStampsCached(ctx, pages, crossPageStamps)
-  // 【FEAT-13】平铺水印（中文 PNG 由渲染进程生成，主进程网格平铺）
+  // 【FEAT-13/52】文字与图片水印
   if (watermark) await applyWatermark(ctx, pages, watermark)
+  // 【FEAT-59】清理 PDF 敏感元数据
+  applyMetadataStrip(pdfDoc, extra?.stripMetadata)
 
   return pdfDoc.save()
 }
 
 /**
  * 【FEAT-12】扁平化 PDF：把逐页栅格化图片按原始页面物理尺寸铺满合成新 PDF。
- * 印章与正文文字合并为单层图像，导出后文字不可选、不可复制。
- * 每页图片按 widthPt/heightPt（pt）建立同等尺寸页面，保证物理尺寸不变。
  */
 export async function createFlattenedPdf(
   pages: FlattenPage[],
-  options?: { dpi?: 150 | 200 | 300 }
+  options?: { dpi?: 150 | 200 | 300; stripMetadata?: boolean }
 ): Promise<Uint8Array> {
   if (pages.length === 0) throw new Error('扁平化失败：没有可处理的页面')
   const pdfDoc = await PDFDocument.create()
-  //  dpi 仅作为元数据标注（图片已由渲染进程按 DPI 渲染），不参与尺寸换算
   void options?.dpi
   for (const page of pages) {
     const bytes = Buffer.from(page.imageBase64, 'base64')
@@ -632,6 +683,7 @@ export async function createFlattenedPdf(
     const pdfPage = pdfDoc.addPage([widthPt, heightPt])
     pdfPage.drawImage(image, { x: 0, y: 0, width: widthPt, height: heightPt })
   }
+  applyMetadataStrip(pdfDoc, options?.stripMetadata)
   return pdfDoc.save()
 }
 
@@ -987,6 +1039,7 @@ async function runOneBatchTask(
     await applyStamps(ctx, pages, task.stamps)
     await applyCrossPageStampsCached(ctx, pages, task.crossPageStamps || [])
     if (task.watermark) await applyWatermark(ctx, pages, task.watermark)
+    applyMetadataStrip(pdfDoc, security?.stripMetadata)
 
     const pdfBytes = await pdfDoc.save()
 

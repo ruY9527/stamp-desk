@@ -99,6 +99,7 @@ interface ProcessOneParams {
   certPassword?: string
   signReason?: string
   signLocation?: string
+  stripMetadata?: boolean
 }
 
 async function processSingleFile(params: ProcessOneParams): Promise<{
@@ -122,6 +123,7 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
     certPassword,
     signReason,
     signLocation,
+    stripMetadata,
   } = params
   const meta = await pdfService.getPdfMeta(inputPath)
   const fileName = path.basename(inputPath)
@@ -186,11 +188,13 @@ async function processSingleFile(params: ProcessOneParams): Promise<{
     }
   }
 
-  let pdfBytes = await pdfService.stampPdfFile(inputPath, stamps, crossPageStamps, template.watermark)
+  let pdfBytes = await pdfService.stampPdfFile(inputPath, stamps, crossPageStamps, template.watermark, {
+    stripMetadata,
+  })
 
   if (flatten) {
     const pages = await rasterizePdfHeadless(pdfBytes, dpi)
-    pdfBytes = await pdfService.createFlattenedPdf(pages)
+    pdfBytes = await pdfService.createFlattenedPdf(pages, { dpi, stripMetadata })
   }
 
   let signed = false
@@ -354,6 +358,7 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
           pageCount: meta.pageCount,
           flatten: parsed.flatten,
           dpi: parsed.dpi,
+          stripMetadata: parsed.stripMetadata,
           signed: Boolean(certPath),
         }
         writeOutput(
@@ -375,6 +380,7 @@ export async function runCli(parsed: CliParsedArgs): Promise<number> {
         certPassword,
         signReason: parsed.signReason,
         signLocation: parsed.signLocation,
+        stripMetadata: parsed.stripMetadata,
       })
       writeOutput(
         parsed.json,

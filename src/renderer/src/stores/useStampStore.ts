@@ -18,6 +18,8 @@ import type {
   CrossPageStampConfig,
   BatchTask,
   WatermarkConfig,
+  RedactionBox,
+  StampGroup,
 } from '@shared/index'
 import { generateId } from '../utils/file'
 import { renderWatermarkTile } from '../utils/watermarkDraw'
@@ -42,6 +44,8 @@ export interface DocumentTab {
   currentPageSizePt: PageSizePt
   pageStamps: Record<number, PageStamp[]>
   crossPageStamps: CrossPageStampConfig[]
+  /** 【FEAT-60】画布涂黑脱敏框 */
+  redactions: RedactionBox[]
   watermark: WatermarkConfig
   past: HistorySnapshot[]
   future: HistorySnapshot[]
@@ -66,6 +70,7 @@ const HISTORY_LIMIT = 50
 interface HistorySnapshot {
   pageStamps: Record<number, PageStamp[]>
   crossPageStamps: CrossPageStampConfig[]
+  redactions?: RedactionBox[]
 }
 
 /** 当前页原始点数尺寸（FEAT-02） */
@@ -111,6 +116,12 @@ interface StampState {
   selectedPlacedStampIds: string[]
   pageStamps: Record<number, PageStamp[]>
   crossPageStamps: CrossPageStampConfig[]
+  /** 【FEAT-60】当前文档的敏感信息涂黑脱敏框 */
+  redactions: RedactionBox[]
+  /** 【FEAT-60】是否处于画布涂黑绘制模式 */
+  redactionMode: boolean
+  /** 【FEAT-61】印章组合预设 */
+  stampGroups: StampGroup[]
   /** 【FEAT-04】复制粘贴剪贴板 */
   clipboard: PageStamp | null
 
@@ -173,6 +184,16 @@ interface StampState {
   updateStampPosition: (pageIndex: number, stampId: string, position: PageStamp['position']) => void
   addCrossPageStamp: (config: CrossPageStampConfig) => void
   removeCrossPageStamp: (id: string) => void
+  /** 【FEAT-60】画布涂黑脱敏框操作 */
+  setRedactionMode: (enabled: boolean) => void
+  addRedaction: (box: Omit<RedactionBox, 'id'> & { id?: string }) => void
+  updateRedaction: (id: string, patch: Partial<RedactionBox>) => void
+  removeRedaction: (id: string) => void
+  clearPageRedactions: (pageIndex: number) => void
+  /** 【FEAT-61】印章组合预设 */
+  setStampGroups: (groups: StampGroup[]) => void
+  addStampGroup: (group: StampGroup) => void
+  removeStampGroup: (id: string) => void
   updateCrossPageStamp: (
     id: string,
     updates: Partial<CrossPageStampConfig>,
@@ -250,6 +271,8 @@ const workspaceState = {
   // 【FEAT-20】重置工作区时清除「文档已修改」标记
   pdfModified: false,
   pdfPassword: null as string | null,
+  redactions: [] as RedactionBox[],
+  redactionMode: false,
 }
 
 /** 根据页面旋转增量同步变换该页已放置印章的归一化坐标、宽高与角度 */
@@ -349,6 +372,7 @@ function makeSnapshot(state: StampState): HistorySnapshot {
   return {
     pageStamps: JSON.parse(JSON.stringify(state.pageStamps)),
     crossPageStamps: JSON.parse(JSON.stringify(state.crossPageStamps)),
+    redactions: JSON.parse(JSON.stringify(state.redactions || [])),
   }
 }
 
@@ -378,6 +402,7 @@ const initialState = {
     gapY: 160,
   } as WatermarkConfig,
   stampConfigs: [] as StampConfig[],
+  stampGroups: [] as StampGroup[],
   selectedStampId: null,
   clipboard: null as PageStamp | null,
   templates: [] as StampTemplate[],
@@ -406,6 +431,7 @@ function captureTab(state: StampState, id: string): DocumentTab {
     currentPageSizePt: state.currentPageSizePt,
     pageStamps: state.pageStamps,
     crossPageStamps: state.crossPageStamps,
+    redactions: state.redactions,
     watermark: state.watermark,
     past: state.past,
     future: state.future,
@@ -425,6 +451,8 @@ export const useStampStore = create<StampState>((set, get) => ({
       currentPage: 0,
       pageStamps: {},
       crossPageStamps: [],
+      redactions: [],
+      redactionMode: false,
       selectedPlacedStampId: null,
       selectedPlacedStampIds: [],
       past: [],
@@ -502,6 +530,8 @@ export const useStampStore = create<StampState>((set, get) => ({
           currentPageSizePt: existing.currentPageSizePt,
           pageStamps: existing.pageStamps,
           crossPageStamps: existing.crossPageStamps,
+          redactions: existing.redactions || [],
+          redactionMode: false,
           watermark: existing.watermark,
           past: existing.past,
           future: existing.future,
@@ -527,6 +557,7 @@ export const useStampStore = create<StampState>((set, get) => ({
         currentPageSizePt: state.currentPageSizePt,
         pageStamps: {},
         crossPageStamps: [],
+        redactions: [],
         watermark: initialState.watermark,
         past: [],
         future: [],
@@ -544,6 +575,8 @@ export const useStampStore = create<StampState>((set, get) => ({
         currentPage: 0,
         pageStamps: {},
         crossPageStamps: [],
+        redactions: [],
+        redactionMode: false,
         watermark: initialState.watermark,
         past: [],
         future: [],
@@ -574,6 +607,8 @@ export const useStampStore = create<StampState>((set, get) => ({
         currentPageSizePt: target.currentPageSizePt,
         pageStamps: target.pageStamps,
         crossPageStamps: target.crossPageStamps,
+        redactions: target.redactions || [],
+        redactionMode: false,
         watermark: target.watermark,
         past: target.past,
         future: target.future,
@@ -615,6 +650,8 @@ export const useStampStore = create<StampState>((set, get) => ({
         currentPageSizePt: target.currentPageSizePt,
         pageStamps: target.pageStamps,
         crossPageStamps: target.crossPageStamps,
+        redactions: target.redactions || [],
+        redactionMode: false,
         watermark: target.watermark,
         past: target.past,
         future: target.future,
@@ -1201,6 +1238,7 @@ export const useStampStore = create<StampState>((set, get) => ({
       return {
         pageStamps: previous.pageStamps,
         crossPageStamps: previous.crossPageStamps,
+        redactions: previous.redactions ?? state.redactions,
         past: state.past.slice(0, -1),
         future: [makeSnapshot(state), ...state.future].slice(0, HISTORY_LIMIT),
         selectedPlacedStampId: null,
@@ -1215,6 +1253,7 @@ export const useStampStore = create<StampState>((set, get) => ({
       return {
         pageStamps: next.pageStamps,
         crossPageStamps: next.crossPageStamps,
+        redactions: next.redactions ?? state.redactions,
         past: [...state.past, makeSnapshot(state)].slice(-HISTORY_LIMIT),
         future: state.future.slice(1),
         selectedPlacedStampId: null,
@@ -1394,6 +1433,58 @@ export const useStampStore = create<StampState>((set, get) => ({
     })
     if (changed) set({ stampConfigs: next })
   },
+
+  /** 【FEAT-60】画布敏感信息涂黑脱敏框操作 */
+  setRedactionMode: (enabled) =>
+    set((state) => ({
+      redactionMode: enabled,
+      selectedStampId: enabled ? null : state.selectedStampId,
+    })),
+
+  addRedaction: (box) =>
+    set((state) => ({
+      ...withHistory(state),
+      redactions: [...state.redactions, { ...box, id: box.id || generateId() }],
+    })),
+
+  updateRedaction: (id, patch) =>
+    set((state) => ({
+      ...withHistory(state),
+      redactions: state.redactions.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+    })),
+
+  removeRedaction: (id) =>
+    set((state) => ({
+      ...withHistory(state),
+      redactions: state.redactions.filter((r) => r.id !== id),
+    })),
+
+  clearPageRedactions: (pageIndex) =>
+    set((state) => ({
+      ...withHistory(state),
+      redactions: state.redactions.filter((r) => r.pageIndex !== pageIndex),
+    })),
+
+  /** 【FEAT-61】印章组合预设 */
+  setStampGroups: (groups) => set({ stampGroups: groups }),
+
+  addStampGroup: (group) =>
+    set((state) => {
+      const next = [group, ...state.stampGroups.filter((g) => g.id !== group.id)]
+      if (typeof window !== 'undefined' && window.electronAPI?.saveStampGroups) {
+        void window.electronAPI.saveStampGroups(next)
+      }
+      return { stampGroups: next }
+    }),
+
+  removeStampGroup: (id) =>
+    set((state) => {
+      const next = state.stampGroups.filter((g) => g.id !== id)
+      if (typeof window !== 'undefined' && window.electronAPI?.saveStampGroups) {
+        void window.electronAPI.saveStampGroups(next)
+      }
+      return { stampGroups: next }
+    }),
 
   reset: () => set(initialState),
 }))

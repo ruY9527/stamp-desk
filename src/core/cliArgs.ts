@@ -33,13 +33,15 @@ export interface CliParsedArgs {
   conflictStrategy: 'rename' | 'overwrite' | 'skip'
   /** 【FEAT-57】演练模式：仅输出计划与路由命中，不写盘不推进编号 */
   dryRun: boolean
+  /** 【FEAT-59】导出前清理 PDF 敏感元数据（Author/Creator/Keywords） */
+  stripMetadata: boolean
   flatten: boolean
   dpi: 150 | 200 | 300
   json: boolean
   error?: string
 }
 
-export const CLI_HELP_TEXT = `StampDesk CLI (v1.6.0) - Headless PDF Stamping
+export const CLI_HELP_TEXT = `StampDesk CLI (v1.7.0) - Headless PDF Stamping
 
 Usage:
   Single:    StampDesk --cli --input <file.pdf> --template <id-or-name> --output <out.pdf> [options]
@@ -50,6 +52,7 @@ Options:
   --cli                     Enable headless CLI mode (no GUI window)
   --list-templates          List all available saved templates and exit
   --dry-run                 Simulate stamping/routing without writing files
+  --strip-metadata          Strip sensitive PDF metadata (Author/Keywords/Creator)
   --input, -i <path>        Input PDF file path (single mode)
   --output, -o <path>       Output PDF file path (single mode)
   --input-dir <dir>         Input directory containing PDFs (batch mode)
@@ -76,6 +79,7 @@ const KNOWN_OPTIONS = new Set([
   '--cli',
   '--list-templates',
   '--dry-run',
+  '--strip-metadata',
   '--flatten',
   '--json',
   '--help',
@@ -123,6 +127,7 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     mode: 'gui',
     conflictStrategy: 'rename',
     dryRun: false,
+    stripMetadata: false,
     flatten: false,
     dpi: 200,
     json: args.includes('--json'),
@@ -150,6 +155,10 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     }
     if (token === '--dry-run') {
       result.dryRun = true
+      continue
+    }
+    if (token === '--strip-metadata') {
+      result.stripMetadata = true
       continue
     }
     if (token === '--flatten') {

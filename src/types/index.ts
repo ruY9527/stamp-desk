@@ -38,6 +38,32 @@ export type {
   TrustedCertEntry,
 } from '../core/verifyStatus'
 export type { SharedTemplatePackage, SharedStampStub } from '../core/templateShare'
+export type { MetadataStripOptions } from '../core/pdfMetadata'
+export type { StampGroup, StampGroupItem } from '../core/stampGroup'
+export type { AuditChainVerifyResult, AuditSummaryStats } from '../core/auditChain'
+
+/** 【FEAT-60】画布敏感信息涂黑脱敏框（归一化坐标 0-1） */
+export interface RedactionBox {
+  id: string
+  pageIndex: number
+  x: number
+  y: number
+  width: number
+  height: number
+  /** 遮罩底色（默认纯黑 #000000，可选纯白 #ffffff） */
+  color: '#000000' | '#ffffff'
+  /** 可选标签提示（如「已脱敏」） */
+  label?: string
+}
+
+/** 【FEAT-65】热文件夹 failed/ 隔离目录中的异常文件条目 */
+export interface WatchFailedFile {
+  fileName: string
+  filePath: string
+  errorText: string
+  failedAt: number
+  size: number
+}
 export type { PdfPageOp } from '../core/pageOrder'
 export type { AuditRecord, AuditSource, AuditQueryFilter } from '../core/auditExport'
 export type { WatchConflictStrategy } from '../core/watchRules'
@@ -358,6 +384,13 @@ export enum IpcChannels {
   /** 【FEAT-56】Electron safeStorage 安全凭据托管（热文件夹 P12 密码加密） */
   IS_SAFE_STORAGE_AVAILABLE = 'is-safe-storage-available',
   ENCRYPT_SECRET = 'encrypt-secret',
+  /** 【FEAT-61】印章组合预设持久化 */
+  LIST_STAMP_GROUPS = 'list-stamp-groups',
+  SAVE_STAMP_GROUPS = 'save-stamp-groups',
+  /** 【FEAT-65】热文件夹 failed/ 隔离队列查看与一键重投 */
+  LIST_WATCH_FAILED = 'list-watch-failed',
+  REQUEUE_WATCH_FAILED = 'requeue-watch-failed',
+  CLEAR_WATCH_FAILED = 'clear-watch-failed',
 }
 
 /** 轻量 PDF 元数据【BUG-09】 */
@@ -526,6 +559,13 @@ export interface ElectronAPI {
   isSafeStorageAvailable: () => Promise<boolean>
   /** 【FEAT-56】用 Electron safeStorage 加密敏感字符串并返回 base64 密文 */
   encryptSecret: (plainText: string) => Promise<string>
+  /** 【FEAT-61】读取 / 保存印章组合预设 */
+  listStampGroups: () => Promise<import('../core/stampGroup').StampGroup[]>
+  saveStampGroups: (groups: import('../core/stampGroup').StampGroup[]) => Promise<boolean>
+  /** 【FEAT-65】热文件夹 failed/ 隔离队列查看、重投、清空 */
+  listWatchFailed: (ruleId: string) => Promise<WatchFailedFile[]>
+  requeueWatchFailed: (ruleId: string, fileName: string) => Promise<boolean>
+  clearWatchFailed: (ruleId: string) => Promise<number>
 }
 
 /** 【FEAT-07】印章库+模板备份包结构 */
@@ -565,6 +605,8 @@ export interface BatchSecurityOptions {
   signReason?: string
   /** 【FEAT-55】自定义签名地点 */
   signLocation?: string
+  /** 【FEAT-59】清理 PDF 敏感元数据 */
+  stripMetadata?: boolean
 }
 
 /** 【FEAT-17】批量写盘参数（渲染进程主导扁平化流水线时使用） */
@@ -650,6 +692,8 @@ export interface WatchRule extends WatchConfig {
   signReason?: string
   /** 【FEAT-56】自定义签名地点 */
   signLocation?: string
+  /** 【FEAT-59】导出时清理 PDF 敏感元数据 */
+  stripMetadata?: boolean
 }
 
 /** 【FEAT-22/33】应用偏好（托盘常驻 + 开机自启） */
@@ -749,6 +793,8 @@ export interface FlattenOptions {
   dpi?: 150 | 200 | 300
   /** 【FEAT-30】JPEG 压缩质量（0.5 ~ 0.95，默认 0.85） */
   jpegQuality?: number
+  /** 【FEAT-59】导出前清理敏感元数据 */
+  stripMetadata?: boolean
 }
 
 /** 【FEAT-13】斜向平铺文字水印配置（中文先 Canvas 转 PNG 再嵌入） */
@@ -842,6 +888,10 @@ export interface StampPdfParams {
    * 传了 pdfBytes 时主进程不再读取 filePath，避免写临时文件。
    */
   pdfBytes?: Uint8Array
+  /** 【FEAT-59】导出前清理 PDF 敏感元数据 */
+  stripMetadata?: boolean
+  /** 【FEAT-60】画布敏感信息涂黑脱敏框 */
+  redactions?: RedactionBox[]
 }
 
 /** 批量处理任务参数 */

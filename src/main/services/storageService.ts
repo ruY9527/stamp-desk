@@ -418,3 +418,36 @@ export async function removeTrustedCert(
     return next
   })
 }
+
+/** 【FEAT-61】印章组合预设存储路径 */
+function getStampGroupsPath(): string {
+  return path.join(app.getPath('userData'), 'stamp-groups.json')
+}
+
+/** 【FEAT-61】读取印章组合预设 */
+export async function loadStampGroups(): Promise<import('../../core/stampGroup').StampGroup[]> {
+  try {
+    const content = await fs.readFile(getStampGroupsPath(), 'utf-8')
+    const parsed = JSON.parse(content)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (g): g is import('../../core/stampGroup').StampGroup =>
+        !!g && typeof g.id === 'string' && typeof g.name === 'string' && Array.isArray(g.items)
+    )
+  } catch {
+    return []
+  }
+}
+
+/** 【FEAT-61】保存印章组合预设 */
+export async function saveStampGroups(
+  groups: import('../../core/stampGroup').StampGroup[]
+): Promise<boolean> {
+  try {
+    const filePath = getStampGroupsPath()
+    await enqueuePathWrite(filePath, () => atomicWriteFile(filePath, JSON.stringify(groups, null, 2)))
+    return true
+  } catch {
+    return false
+  }
+}

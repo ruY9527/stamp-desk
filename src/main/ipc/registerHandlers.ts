@@ -121,18 +121,24 @@ export function registerIpcHandlers(): void {
    * 【FEAT-20】传入 pdfBytes 时优先用内存态字节（页面已被删改/合并），不再读源文件
    */
   ipcMain.handle(IpcChannels.STAMP_PDF, async (_event, params: StampPdfParams) => {
+    const extra = {
+      redactions: params.redactions,
+      stripMetadata: params.stripMetadata,
+    }
     const pdfBytes = params.pdfBytes
       ? await pdfService.stampPdfBytes(
           params.pdfBytes,
           params.stamps as pdfService.StampDrawItem[],
           (params.crossPageStamps || []) as pdfService.CrossPageDrawItem[],
-          params.watermark
+          params.watermark,
+          extra
         )
       : await pdfService.stampPdfFile(
           params.filePath,
           params.stamps as pdfService.StampDrawItem[],
           (params.crossPageStamps || []) as pdfService.CrossPageDrawItem[],
-          params.watermark
+          params.watermark,
+          extra
         )
     // 转为 Buffer 以便 IPC 序列化（Uint8Array 无法被 structured clone）
     return Buffer.from(pdfBytes)
@@ -746,6 +752,28 @@ export function registerIpcHandlers(): void {
     }
     const encrypted = safeStorage.encryptString(String(plainText ?? ''))
     return encrypted.toString('base64')
+  })
+
+  /** 【FEAT-61】印章组合预设 */
+  ipcMain.handle(IpcChannels.LIST_STAMP_GROUPS, async () => {
+    return storageService.loadStampGroups()
+  })
+  ipcMain.handle(
+    IpcChannels.SAVE_STAMP_GROUPS,
+    async (_event, groups: import('../../core/stampGroup').StampGroup[]) => {
+      return storageService.saveStampGroups(Array.isArray(groups) ? groups : [])
+    }
+  )
+
+  /** 【FEAT-65】热文件夹 failed/ 隔离队列查看、重投、清空 */
+  ipcMain.handle(IpcChannels.LIST_WATCH_FAILED, async (_event, ruleId: string) => {
+    return watchService.listFailedFiles(ruleId)
+  })
+  ipcMain.handle(IpcChannels.REQUEUE_WATCH_FAILED, async (_event, ruleId: string, fileName: string) => {
+    return watchService.requeueFailedFile(ruleId, fileName)
+  })
+  ipcMain.handle(IpcChannels.CLEAR_WATCH_FAILED, async (_event, ruleId: string) => {
+    return watchService.clearFailedFiles(ruleId)
   })
 
   // 说明：process-stamp 通道已删除（BUG-14 死代码清理）

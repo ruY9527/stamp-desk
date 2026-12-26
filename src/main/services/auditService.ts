@@ -16,6 +16,7 @@ import path from 'path'
 import { createHash } from 'crypto'
 import type { AuditRecord, AuditRecordInput, AuditQueryFilter } from '../../types'
 import { filterAuditRecords, isValidAuditRecord } from '../../core/auditExport'
+import { computeAuditEntryHash, GENESIS_PREV_HASH } from '../../core/auditChain'
 
 /** 单文件最大条数，超过后滚动归档 */
 const MAX_RECORDS = 5000
@@ -156,12 +157,21 @@ export async function appendAuditRecord(input: AuditRecordInput): Promise<boolea
       if (!outputSha256 && input.status === 'success' && input.outputPath) {
         outputSha256 = await hashFile(input.outputPath)
       }
-      const record: AuditRecord = {
+      const existing = await readJsonlFile(getLedgerPath())
+      const lastChained = [...existing].reverse().find((r) => typeof r.entryHash === 'string' && r.entryHash)
+      const prevHash = lastChained?.entryHash || GENESIS_PREV_HASH
+
+      const baseRecord: AuditRecord = {
         ...input,
         outputSha256,
         id: input.id || makeId(ts),
         timestamp: ts,
         stampNames: Array.from(new Set((input.stampNames || []).filter(Boolean))),
+        prevHash,
+      }
+      const record: AuditRecord = {
+        ...baseRecord,
+        entryHash: computeAuditEntryHash(baseRecord, prevHash),
       }
       const dir = path.dirname(getLedgerPath())
       await fs.mkdir(dir, { recursive: true })

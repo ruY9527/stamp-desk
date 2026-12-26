@@ -29,9 +29,13 @@ import {
   Undo2,
   Redo2,
   Grid3X3,
+  Layers,
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { useI18n } from '../hooks/useI18n'
+import { buildStampGroupFromSelection } from '../../../core/stampGroup'
+import { generateId } from '../utils/file'
+import { toast } from './Toast'
 import {
   STAMP_SIZE_PRESETS,
   mmSizeToNormalized,
@@ -76,6 +80,8 @@ export function PropertyBar() {
   const redo = useStampStore((s) => s.redo)
   const canUndo = useStampStore((s) => s.past.length > 0)
   const canRedo = useStampStore((s) => s.future.length > 0)
+  const addStampGroup = useStampStore((s) => s.addStampGroup)
+  const stampGroups = useStampStore((s) => s.stampGroups)
   // 【FEAT-53】物理毫米坐标基准与 9 宫格快捷锚点面板
   const [coordOrigin, setCoordOrigin] = useState<CoordOriginMode>('top-left')
   const [showAnchorMenu, setShowAnchorMenu] = useState(false)
@@ -241,6 +247,26 @@ export function PropertyBar() {
             title="批量解锁"
           >
             <Unlock size={13} /> 解锁
+          </button>
+          <button
+            onClick={() => {
+              const idSet = new Set(selectedPlacedStampIds)
+              const selectedStamps = Object.values(pageStamps)
+                .flat()
+                .filter((s) => idSet.has(s.id))
+              const group = buildStampGroupFromSelection(
+                generateId(),
+                `落款组合 #${stampGroups.length + 1}`,
+                selectedStamps
+              )
+              if (!group) return
+              addStampGroup(group)
+              toast.success(`已保存印章组合「${group.name}」（${group.items.length} 枚）`)
+            }}
+            className="px-2 py-1 rounded border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 flex items-center gap-1"
+            title="将选中的多枚印章保存为落款套件，日后一键整组落章"
+          >
+            <Layers size={13} /> 存为组合
           </button>
           <button
             onClick={removeSelectedStamps}

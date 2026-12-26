@@ -88,6 +88,7 @@ export function BatchPanel() {
   const [showSecurity, setShowSecurity] = useState(false)
   const [flatten, setFlatten] = useState(false)
   const [flattenDpi, setFlattenDpi] = useState<150 | 200 | 300>(200)
+  const [stripMetadata, setStripMetadata] = useState(false)
   const [signEnabled, setSignEnabled] = useState(false)
   const [certPath, setCertPath] = useState('')
   const [certPassword, setCertPassword] = useState('')
@@ -109,6 +110,52 @@ export function BatchPanel() {
   const [draftCertPassword, setDraftCertPassword] = useState('')
   const [safeStorageAvailable, setSafeStorageAvailable] = useState(false)
   const [watchBusy, setWatchBusy] = useState(false)
+  // 【FEAT-65】热文件夹 failed/ 隔离队列查看与重投状态
+  const [failedDrawerRuleId, setFailedDrawerRuleId] = useState<string | null>(null)
+  const [failedFiles, setFailedFiles] = useState<import('@shared/index').WatchFailedFile[]>([])
+  const [loadingFailed, setLoadingFailed] = useState(false)
+
+  const openFailedDrawer = async (ruleId: string) => {
+    if (failedDrawerRuleId === ruleId) {
+      setFailedDrawerRuleId(null)
+      return
+    }
+    setFailedDrawerRuleId(ruleId)
+    setLoadingFailed(true)
+    try {
+      const list = await window.electronAPI.listWatchFailed(ruleId)
+      setFailedFiles(list)
+    } catch {
+      setFailedFiles([])
+    } finally {
+      setLoadingFailed(false)
+    }
+  }
+
+  const handleRequeueFailed = async (ruleId: string, fileName: string) => {
+    try {
+      const ok = await window.electronAPI.requeueWatchFailed(ruleId, fileName)
+      if (ok) {
+        toast.success(`已重新投递：${fileName}`)
+        const list = await window.electronAPI.listWatchFailed(ruleId)
+        setFailedFiles(list)
+      } else {
+        toast.warning('未能重新投递，文件可能已移走')
+      }
+    } catch (err) {
+      toast.error('重新投递失败：' + (err instanceof Error ? err.message : '未知错误'))
+    }
+  }
+
+  const handleClearFailed = async (ruleId: string) => {
+    try {
+      const n = await window.electronAPI.clearWatchFailed(ruleId)
+      setFailedFiles([])
+      toast.info(`已清理 ${n} 个隔离失败文件`)
+    } catch {
+      toast.error('清理隔离目录失败')
+    }
+  }
   /** 【FEAT-22/33】关闭窗口最小化到托盘 + 开机自启 */
   const [minimizeToTray, setMinimizeToTray] = useState(false)
   const [openAtLogin, setOpenAtLogin] = useState(false)
@@ -603,6 +650,7 @@ export function BatchPanel() {
             stamps: task.stamps,
             crossPageStamps: task.crossPageStamps,
             watermark: task.watermark,
+            ...(stripMetadata ? { stripMetadata: true } : {}),
           })
           if (cancelRef.current) {
             cancelledCount++
@@ -618,7 +666,7 @@ export function BatchPanel() {
             updateBatchTask(task.taskId, { status: 'cancelled', progress: 0 })
             continue
           }
-          bytes = await window.electronAPI.flattenPdf(pages, { dpi: flattenDpi })
+          bytes = await window.electronAPI.flattenPdf(pages, { dpi: flattenDpi, stripMetadata })
           if (cancelRef.current) {
             cancelledCount++
             updateBatchTask(task.taskId, { status: 'cancelled', progress: 0 })
@@ -960,13 +1008,18 @@ export function BatchPanel() {
         succeededTaskIds = await runFlattenPipeline(tasksWithStamps)
       } else {
         const security: BatchSecurityOptions | undefined =
-          signEnabled && certInfo && certPath
+          (signEnabled && certInfo && certPath) || stripMetadata
             ? {
-                signEnabled: true,
-                certPath,
-                certPassword,
-                signReason: signReason.trim() || undefined,
-                signLocation: signLocation.trim() || undefined,
+                ...(signEnabled && certInfo && certPath
+                  ? {
+                      signEnabled: true,
+                      certPath,
+                      certPassword,
+                      signReason: signReason.trim() || undefined,
+                      signLocation: signLocation.trim() || undefined,
+                    }
+                  : {}),
+                ...(stripMetadata ? { stripMetadata: true } : {}),
               }
             : undefined
         const results = await window.electronAPI.batchProcess(tasksWithStamps, {
@@ -1219,6 +1272,15 @@ export function BatchPanel() {
                   <span className="text-[11px] text-gray-400">
                     每页栅格化为图像，文字不可选中/提取
                   </span>
+                  <label className="flex items-center gap-1 text-xs text-gray-600 dark:text-muted-foreground ml-2">
+                    <input
+                      type="checkbox"
+                      checked={stripMetadata}
+                      onChange={(e) => setStripMetadata(e.target.checked)}
+                      disabled={processing}
+                    />
+                    清理敏感元数据
+                  </label>
                 </div>
 
                 {/* 数字签名 */}
@@ -1646,6 +1708,13 @@ export function BatchPanel() {
                         {rule.name}
                       </span>
                       <button
+                        onClick={() => void openFailedDrawer(rule.id)}
+                        className="text-xs text-amber-600 hover:underline"
+                        title="查看 failed/ 隔离目录中的异常文件并一键重投"
+                      >
+                        隔离队列
+                      </button>
+                      <button
                         onClick={() => handleEditRule(rule)}
                         className="text-xs text-blue-600 hover:underline"
                       >
@@ -1664,8 +1733,54 @@ export function BatchPanel() {
                       {rule.moveToProcessed ? ' · 移入 processed/' : ''}
                       {rule.flatten ? ` · 扁平化 ${rule.flattenDpi || 200}DPI` : ''}
                       {rule.signEnabled && rule.certPath ? ' · P12自动签章' : ''}
+                      {rule.stripMetadata ? ' · 清理元数据' : ''}
                       {rule.includePattern ? ` · 含 ${rule.includePattern}` : ''}
                     </div>
+                    {/* 【FEAT-65】热文件夹 failed/ 隔离文件可视化与一键重投 */}
+                    {failedDrawerRuleId === rule.id && (
+                      <div className="mt-1.5 pt-1.5 border-t border-amber-100 dark:border-amber-900/40 bg-amber-50/40 dark:bg-amber-950/20 rounded p-2 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between">
+                          <span className="font-medium text-amber-800 dark:text-amber-300">
+                            failed/ 隔离队列（{failedFiles.length}）
+                          </span>
+                          {failedFiles.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void handleClearFailed(rule.id)}
+                              className="text-red-500 hover:underline"
+                            >
+                              清空隔离
+                            </button>
+                          )}
+                        </div>
+                        {loadingFailed ? (
+                          <div className="text-gray-400">正在读取隔离目录…</div>
+                        ) : failedFiles.length === 0 ? (
+                          <div className="text-gray-400">当前无隔离失败文件</div>
+                        ) : (
+                          failedFiles.map((ff) => (
+                            <div
+                              key={ff.fileName}
+                              className="flex items-center justify-between gap-2 bg-white dark:bg-card px-2 py-1 rounded border border-amber-200/70 dark:border-border"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-medium truncate">{ff.fileName}</div>
+                                <div className="text-red-500 truncate" title={ff.errorText}>
+                                  {ff.errorText}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void handleRequeueFailed(rule.id, ff.fileName)}
+                                className="px-2 py-0.5 bg-blue-500 text-white rounded hover:bg-blue-600 shrink-0"
+                              >
+                                重新投递
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
 
@@ -1819,6 +1934,14 @@ export function BatchPanel() {
                           onChange={(e) => setDraft({ ...draft, notify: e.target.checked })}
                         />
                         桌面通知
+                      </label>
+                      <label className="flex items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={!!draft.stripMetadata}
+                          onChange={(e) => setDraft({ ...draft, stripMetadata: e.target.checked })}
+                        />
+                        清理元数据
                       </label>
                       <label className="flex items-center gap-1" title="通过系统钥匙串/DPAPI 安全加密托管 P12 证书口令">
                         <input

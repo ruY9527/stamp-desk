@@ -37,8 +37,10 @@ const SHORTCUTS: ShortcutRow[] = [
     category: '页面与文件',
     items: [
       { keys: '页码输入框 + Enter', desc: '跳转到指定页' },
+      { keys: 'Ctrl/Cmd + F', desc: '文档内全文搜索并一键落章' },
+      { keys: 'Ctrl/Cmd + K', desc: '打开全局快捷命令面板' },
       { keys: '?', desc: '打开本快捷键速查' },
-      { keys: '拖拽 PDF 到窗口', desc: '打开 / 替换当前 PDF' },
+      { keys: '拖拽 PDF / 模板包到窗口', desc: '打开 PDF、图片转 PDF 或导入 .sdtemplate.json' },
     ],
   },
 ]

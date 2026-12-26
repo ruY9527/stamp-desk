@@ -5,9 +5,11 @@
 
 import { lazy, Suspense, useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
-import { Ruler } from 'lucide-react'
+import { Ruler, Search, X, ChevronUp, ChevronDown, Stamp } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { StampOverlay } from './StampOverlay'
+import { searchKeywordAnchors } from '../utils/pdfTextSearch'
+import { toast } from './Toast'
 
 const TextStampModal = lazy(() =>
   import('./TextStampModal').then((m) => ({ default: m.TextStampModal }))
@@ -52,10 +54,27 @@ export function PdfPreview() {
   const setPdfPassword = useStampStore((s) => s.setPdfPassword)
   const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
   const currentPageSizePt = useStampStore((s) => s.currentPageSizePt)
+  const setCurrentPage = useStampStore((s) => s.setCurrentPage)
+  const redactions = useStampStore((s) => s.redactions)
+  const redactionMode = useStampStore((s) => s.redactionMode)
+  const addRedaction = useStampStore((s) => s.addRedaction)
+  const updateRedaction = useStampStore((s) => s.updateRedaction)
+  const removeRedaction = useStampStore((s) => s.removeRedaction)
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null)
   // 【FEAT-53】标尺与 10mm 参考网格开关
   const [showRulerGrid, setShowRulerGrid] = useState(false)
+  // 【FEAT-60】拖拽绘制涂黑脱敏框临时矩形
+  const [redactionDraft, setRedactionDraft] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
+  // 【FEAT-62】文档内全文搜索（Ctrl/Cmd + F）与命中高亮
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchHits, setSearchHits] = useState<
+    Array<{ pageIndex: number; relativeX: number; relativeY: number; text: string }>
+  >([])
+  const [activeHitIdx, setActiveHitIdx] = useState(0)
+  const [searching, setSearching] = useState(false)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   // 【FEAT-52】图片水印平铺 CSS 背景缓存
   const [imageTileBg, setImageTileBg] = useState<{ backgroundImage: string; backgroundSize: string } | null>(null)
   // BUG-12：canvasSize 保存 CSS 逻辑尺寸（覆盖层坐标基准），渲染像素按 DPR 放大
@@ -76,13 +95,99 @@ export function PdfPreview() {
     incorrect: false,
   })
 
-  // 组件卸载时确保清理残留的 window 级框选监听
+  // 组件卸载时确保清理残留的 window 级框选监听；注册 Ctrl/Cmd + F 文档内搜索快捷键
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && pdfDoc) {
+        e.preventDefault()
+        setSearchOpen(true)
+        window.setTimeout(() => searchInputRef.current?.focus(), 20)
+      } else if (e.key === 'Escape' && searchOpen) {
+        setSearchOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
     return () => {
+      window.removeEventListener('keydown', onKeyDown)
       marqueeCleanupRef.current?.()
       marqueeCleanupRef.current = null
     }
-  }, [])
+  }, [pdfDoc, searchOpen])
+
+  /** 【FEAT-62】执行全篇文本搜索 */
+  const runDocSearch = async (query: string) => {
+    const q = query.trim()
+    if (!q || !pdfDoc) {
+      setSearchHits([])
+      setActiveHitIdx(0)
+      return
+    }
+    setSearching(true)
+    try {
+      const hits = await searchKeywordAnchors(pdfDoc, [
+        {
+          id: 'doc-search',
+          keyword: q,
+          stampConfigId: '',
+          matchMode: 'all',
+          offsetXMm: 0,
+          offsetYMm: 0,
+          widthMm: 40,
+          rotation: 0,
+        },
+      ])
+      const mapped = hits.map((h) => ({
+        pageIndex: h.pageIndex,
+        relativeX: h.relativeX,
+        relativeY: h.relativeY,
+        text: q,
+      }))
+      setSearchHits(mapped)
+      setActiveHitIdx(0)
+      if (mapped.length > 0) {
+        setCurrentPage(mapped[0].pageIndex)
+      } else {
+        toast.info(`未找到「${q}」`)
+      }
+    } catch {
+      toast.error('全文搜索失败')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  /** 【FEAT-62】在单个或全部搜索命中位置放置当前选中印章 */
+  const stampAtHits = (hits: Array<{ pageIndex: number; relativeX: number; relativeY: number }>) => {
+    if (!selectedStampId) {
+      toast.warning('请先在右侧印章库选中一枚印章')
+      return
+    }
+    const config = stampConfigs.find((c) => c.id === selectedStampId)
+    if (!config) return
+    if (isStampPinProtected(config) && !unlockedStampIds.includes(config.id)) {
+      toast.warning('该印章受 PIN 保护，请先解锁')
+      return
+    }
+    const stampNormWidth = 0.15
+    const pixelWidth = stampNormWidth * Math.max(1, canvasSize.width)
+    const pixelHeight = (config.defaultHeight / Math.max(1, config.defaultWidth)) * pixelWidth
+    const stampNormHeight = Math.min(0.4, pixelHeight / Math.max(1, canvasSize.height))
+    for (const h of hits) {
+      placeStamp(h.pageIndex, {
+        stampConfigId: config.id,
+        position: {
+          x: clamp(h.relativeX - stampNormWidth / 2, 0, 1 - stampNormWidth),
+          y: clamp(h.relativeY - stampNormHeight / 2, 0, 1 - stampNormHeight),
+          width: stampNormWidth,
+          height: stampNormHeight,
+          rotation: 0,
+          pageIndex: h.pageIndex,
+          opacity: 1,
+        },
+      })
+    }
+    toast.success(`已在 ${hits.length} 处命中位置放置「${config.name}」`)
+  }
 
   // 加载PDF文档：切换文档时取消旧任务并清空旧文档引用（BUG-08 竞态），传副本防 Worker detach
   useEffect(() => {
@@ -392,13 +497,53 @@ export function PdfPreview() {
     )
   }
 
-  /** 【FEAT-25】空白处按下鼠标拖拽框选多枚印章（仅未选中待盖章印章库项时启用） */
+  /** 【FEAT-25/60】空白处拖拽：脱敏模式下绘制涂黑框，否则框选多枚印章 */
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (selectedStampId || e.button !== 0 || !canvasRef.current || canvasSize.width <= 0) return
+    if (e.button !== 0 || !canvasRef.current || canvasSize.width <= 0) return
     if (e.target !== canvasRef.current) return
     const rect = canvasRef.current.getBoundingClientRect()
     const startX = e.clientX - rect.left
     const startY = e.clientY - rect.top
+
+    if (redactionMode) {
+      e.preventDefault()
+      setRedactionDraft({ x1: startX, y1: startY, x2: startX, y2: startY })
+      const onMove = (ev: MouseEvent) => {
+        const curX = Math.max(0, Math.min(canvasSize.width, ev.clientX - rect.left))
+        const curY = Math.max(0, Math.min(canvasSize.height, ev.clientY - rect.top))
+        setRedactionDraft({ x1: startX, y1: startY, x2: curX, y2: curY })
+      }
+      const cleanup = () => {
+        window.removeEventListener('mousemove', onMove)
+        window.removeEventListener('mouseup', onUp)
+        if (marqueeCleanupRef.current === cleanup) marqueeCleanupRef.current = null
+      }
+      const onUp = (ev: MouseEvent) => {
+        cleanup()
+        const endX = Math.max(0, Math.min(canvasSize.width, ev.clientX - rect.left))
+        const endY = Math.max(0, Math.min(canvasSize.height, ev.clientY - rect.top))
+        const w = Math.abs(endX - startX)
+        const h = Math.abs(endY - startY)
+        if (w >= 8 && h >= 6) {
+          addRedaction({
+            pageIndex: currentPage,
+            x: Math.min(startX, endX) / canvasSize.width,
+            y: Math.min(startY, endY) / canvasSize.height,
+            width: w / canvasSize.width,
+            height: h / canvasSize.height,
+            color: '#000000',
+          })
+        }
+        setRedactionDraft(null)
+      }
+      marqueeCleanupRef.current?.()
+      marqueeCleanupRef.current = cleanup
+      window.addEventListener('mousemove', onMove)
+      window.addEventListener('mouseup', onUp)
+      return
+    }
+
+    if (selectedStampId) return
     marqueeMovedRef.current = false
 
     const onMove = (ev: MouseEvent) => {
@@ -455,20 +600,130 @@ export function PdfPreview() {
       ref={containerRef}
       onWheel={handleWheel}
     >
-      {/* 【FEAT-53】右上角标尺与 10mm 参考网格快捷开关 */}
+      {/* 【FEAT-53/62】浮动快捷工具：文档内搜索 + 毫米标尺网格 */}
       {canvasSize.width > 0 && (
-        <button
-          type="button"
-          onClick={() => setShowRulerGrid((v) => !v)}
-          className={`fixed bottom-12 right-80 z-20 px-2 py-1 rounded-md border text-[11px] shadow-sm flex items-center gap-1 transition-colors ${
-            showRulerGrid
-              ? 'bg-blue-500 text-white border-blue-500'
-              : 'bg-white/90 dark:bg-card/90 text-gray-600 dark:text-muted-foreground border-gray-200 dark:border-border hover:bg-gray-50'
-          }`}
-          title="切换毫米标尺与 10mm 参考网格"
-        >
-          <Ruler size={12} /> 标尺网格
-        </button>
+        <div className="fixed bottom-12 right-80 z-20 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen((v) => !v)
+              window.setTimeout(() => searchInputRef.current?.focus(), 20)
+            }}
+            className={`px-2 py-1 rounded-md border text-[11px] shadow-sm flex items-center gap-1 transition-colors ${
+              searchOpen
+                ? 'bg-amber-500 text-white border-amber-500'
+                : 'bg-white/90 dark:bg-card/90 text-gray-600 dark:text-muted-foreground border-gray-200 dark:border-border hover:bg-gray-50'
+            }`}
+            title="全文搜索并一键落章 (Ctrl/Cmd + F)"
+          >
+            <Search size={12} /> 搜词落章
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowRulerGrid((v) => !v)}
+            className={`px-2 py-1 rounded-md border text-[11px] shadow-sm flex items-center gap-1 transition-colors ${
+              showRulerGrid
+                ? 'bg-blue-500 text-white border-blue-500'
+                : 'bg-white/90 dark:bg-card/90 text-gray-600 dark:text-muted-foreground border-gray-200 dark:border-border hover:bg-gray-50'
+            }`}
+            title="切换毫米标尺与 10mm 参考网格"
+          >
+            <Ruler size={12} /> 标尺网格
+          </button>
+        </div>
+      )}
+
+      {/* 【FEAT-62】文档内全文搜索浮动栏 */}
+      {searchOpen && pdfDoc && (
+        <div className="sticky top-0 z-30 mb-3 mx-auto max-w-[600px] bg-white dark:bg-card border border-gray-200 dark:border-border rounded-lg shadow-lg px-3 py-2 flex items-center gap-2 text-xs">
+          <Search size={14} className="text-gray-400 shrink-0" />
+          <input
+            ref={searchInputRef}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                if (searchHits.length > 0 && !searching) {
+                  const next = e.shiftKey
+                    ? (activeHitIdx - 1 + searchHits.length) % searchHits.length
+                    : (activeHitIdx + 1) % searchHits.length
+                  setActiveHitIdx(next)
+                  setCurrentPage(searchHits[next].pageIndex)
+                } else {
+                  void runDocSearch(searchQuery)
+                }
+              }
+            }}
+            placeholder="输入关键字（如：甲方盖章）按回车搜索…"
+            className="flex-1 outline-none bg-transparent text-xs"
+          />
+          <button
+            type="button"
+            onClick={() => void runDocSearch(searchQuery)}
+            disabled={searching}
+            className="px-2 py-1 rounded bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50"
+          >
+            {searching ? '搜索中' : '搜索'}
+          </button>
+          {searchHits.length > 0 && (
+            <>
+              <span className="text-gray-500 shrink-0">
+                {activeHitIdx + 1}/{searchHits.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const prev = (activeHitIdx - 1 + searchHits.length) % searchHits.length
+                  setActiveHitIdx(prev)
+                  setCurrentPage(searchHits[prev].pageIndex)
+                }}
+                className="p-0.5 hover:bg-gray-100 rounded"
+                title="上一个"
+              >
+                <ChevronUp size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = (activeHitIdx + 1) % searchHits.length
+                  setActiveHitIdx(next)
+                  setCurrentPage(searchHits[next].pageIndex)
+                }}
+                className="p-0.5 hover:bg-gray-100 rounded"
+                title="下一个"
+              >
+                <ChevronDown size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={() => stampAtHits([searchHits[activeHitIdx]])}
+                className="px-2 py-1 rounded border border-emerald-300 text-emerald-700 hover:bg-emerald-50 flex items-center gap-0.5 shrink-0"
+                title="在当前命中处放置选中印章"
+              >
+                <Stamp size={12} /> 此处落章
+              </button>
+              <button
+                type="button"
+                onClick={() => stampAtHits(searchHits)}
+                className="px-2 py-1 rounded bg-emerald-500 text-white hover:bg-emerald-600 shrink-0"
+                title="在全篇所有命中处一键落章"
+              >
+                全部落章
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen(false)
+              setSearchHits([])
+            }}
+            className="p-0.5 text-gray-400 hover:text-gray-700"
+          >
+            <X size={14} />
+          </button>
+        </div>
       )}
       <div className="flex justify-center">
         <div
@@ -562,6 +817,78 @@ export function PdfPreview() {
 
           {/* 骑缝章切片预览（BUG-01） */}
           {canvasSize.width > 0 && crossPageStamps.map(renderCrossPagePreview)}
+
+          {/* 【FEAT-60】敏感信息涂黑脱敏框图层（位于印章之下） */}
+          {canvasSize.width > 0 &&
+            redactions
+              .filter((r) => r.pageIndex === currentPage)
+              .map((box) => (
+                <div
+                  key={box.id}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    updateRedaction(box.id, {
+                      color: box.color === '#000000' ? '#ffffff' : '#000000',
+                    })
+                  }}
+                  title="点击切换黑/白遮罩，悬停右上角删除"
+                  className="absolute group z-15 border border-amber-400/70 cursor-pointer"
+                  style={{
+                    left: box.x * canvasSize.width,
+                    top: box.y * canvasSize.height,
+                    width: box.width * canvasSize.width,
+                    height: box.height * canvasSize.height,
+                    backgroundColor: box.color,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      removeRedaction(box.id)
+                    }}
+                    className="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-red-500 text-white text-[10px] flex items-center justify-center opacity-0 group-hover:opacity-100 shadow"
+                    title="删除脱敏框"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+
+          {/* 【FEAT-60】正在拖拽绘制的脱敏遮罩预览 */}
+          {redactionDraft && (
+            <div
+              className="absolute bg-black/75 border border-amber-400 pointer-events-none z-40"
+              style={{
+                left: Math.min(redactionDraft.x1, redactionDraft.x2),
+                top: Math.min(redactionDraft.y1, redactionDraft.y2),
+                width: Math.abs(redactionDraft.x2 - redactionDraft.x1),
+                height: Math.abs(redactionDraft.y2 - redactionDraft.y1),
+              }}
+            />
+          )}
+
+          {/* 【FEAT-62】文档内搜索命中高亮标记 */}
+          {canvasSize.width > 0 &&
+            searchHits
+              .map((h, idx) => ({ ...h, idx }))
+              .filter((h) => h.pageIndex === currentPage)
+              .map((h) => (
+                <div
+                  key={`hit-${h.idx}`}
+                  className={`absolute pointer-events-none z-25 rounded border-2 ${
+                    h.idx === activeHitIdx
+                      ? 'border-amber-500 bg-amber-400/35 ring-2 ring-amber-300'
+                      : 'border-amber-400/70 bg-amber-300/20'
+                  }`}
+                  style={{
+                    left: Math.max(0, h.relativeX * canvasSize.width - 28),
+                    top: Math.max(0, h.relativeY * canvasSize.height - 10),
+                    width: 56,
+                    height: 20,
+                  }}
+                />
+              ))}
 
           {/* 印章覆盖层 */}
           {canvasSize.width > 0 &&

@@ -23,9 +23,9 @@
       'nav.menu': '打开导航菜单',
 
       'hero.badgeFormat': 'v{version} · MIT 开源免费',
-      'hero.badgeFallback': 'v1.3.0 · MIT 开源免费',
+      'hero.badgeFallback': 'v1.7.0 · MIT 开源免费',
       'hero.title': '本地离线 · 专业级 PDF 签章工作台',
-      'hero.subtitle': '100% 本地离线不上传文档，国标毫米级公章尺寸，骑缝章、关键字智能定位、批量自动化与 P12 数字签名，一体呈现。',
+      'hero.subtitle': '100% 本地离线不上传文档，集国标毫米级公章、骑缝章、涂黑脱敏与元数据清理、印章组合、全文搜词落章、多标签与 CLI 批处理、P12 数字签名及防篡改链式台账于一体。',
       'hero.ctaDownload': '免费下载',
       'hero.ctaDemo': '在线交互体验',
       'hero.ctaSource': 'GitHub 源码',
@@ -194,9 +194,9 @@
       'nav.menu': 'Open navigation menu',
 
       'hero.badgeFormat': 'v{version} · MIT Open Source',
-      'hero.badgeFallback': 'v1.3.0 · MIT Open Source',
+      'hero.badgeFallback': 'v1.7.0 · MIT Open Source',
       'hero.title': 'Offline-First. Precision PDF Stamping Desk.',
-      'hero.subtitle': 'Your documents never leave your machine. National-standard millimetre seal sizing, cross-page binding seals, keyword-based auto placement, batch automation and P12 digital signatures — all in one place.',
+      'hero.subtitle': 'Your documents never leave your machine. Millimetre-accurate seals, cross-page binding, redaction & metadata scrubbing, stamp groups, full-text search stamping, headless CLI, P12 digital signatures and hash-chained audit ledgers.',
       'hero.ctaDownload': 'Download for free',
       'hero.ctaDemo': 'Try the live demo',
       'hero.ctaSource': 'View on GitHub',

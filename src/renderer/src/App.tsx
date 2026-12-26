@@ -3,7 +3,7 @@
  * 整合所有子模块，提供完整的PDF盖章工作流
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { FileText, Clock, RotateCcw, Trash2, X } from 'lucide-react'
 import { useStampStore } from './stores/useStampStore'
 import { Toolbar } from './components/Toolbar'
@@ -16,9 +16,17 @@ import { ConfirmDialogContainer, confirmDialog } from './components/ConfirmDialo
 import { PropertyBar } from './components/PropertyBar'
 import { PageThumbnails } from './components/PageThumbnails'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
-import { setAppLocale } from './hooks/useI18n'
+import { setAppLocale, useI18n } from './hooks/useI18n'
+import { useTheme } from './hooks/useTheme'
 import { openImagesAsPdf } from './utils/pageOps'
-import type { RecentFileItem, WorkspaceDraft } from '@shared/index'
+import type { RecentFileItem, WorkspaceDraft, SharedTemplatePackage, StampConfig, StampTemplate } from '@shared/index'
+
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+)
+const TemplateImportMapModal = lazy(() =>
+  import('./components/TemplateImportMapModal').then((m) => ({ default: m.TemplateImportMapModal }))
+)
 
 /**
  * 应用主组件
@@ -39,9 +47,26 @@ export default function App() {
   // 【FEAT-33】最近打开列表 & 未导出草稿恢复提示
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([])
   const [pendingDraft, setPendingDraft] = useState<WorkspaceDraft | null>(null)
+  // 【FEAT-63】全局快捷命令面板（Ctrl/Cmd + K）与拖拽导入单模板分享包
+  const [showCommandPalette, setShowCommandPalette] = useState(false)
+  const [droppedTemplatePkg, setDroppedTemplatePkg] = useState<SharedTemplatePackage | null>(null)
+  const { toggle: toggleLocale } = useI18n()
+  const { mode: themeMode, setMode: setThemeMode } = useTheme()
 
   // 【FEAT-04】全局快捷键（撤销/重做/复制粘贴/删除/方向键微调）
   useKeyboardShortcuts()
+
+  // 【FEAT-63】注册 Ctrl/Cmd + K 唤起全局快捷命令面板
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setShowCommandPalette((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   // 初始化时加载模板列表和印章库
   useEffect(() => {
@@ -58,6 +83,11 @@ export default function App() {
         console.error('加载模板列表失败:', err)
         toast.error('加载模板列表失败')
       })
+    // 【FEAT-61】加载印章组合预设
+    window.electronAPI
+      .listStampGroups()
+      .then((groups) => useStampStore.getState().setStampGroups(groups || []))
+      .catch(() => {})
     window.electronAPI
       .loadStamps()
       .then((stamps) => {
@@ -246,6 +276,20 @@ export default function App() {
     e.preventDefault()
     setIsDragging(false)
     const files = Array.from(e.dataTransfer.files)
+    // 【FEAT-63】拖入 .sdtemplate.json 单模板分享包直接唤起导入映射弹窗
+    const tplFile = files.find((f) => f.name.toLowerCase().endsWith('.sdtemplate.json'))
+    if (tplFile) {
+      const fp = window.electronAPI.getPathForFile(tplFile)
+      if (fp) {
+        try {
+          const res = await window.electronAPI.importTemplateShare(fp)
+          if (res) setDroppedTemplatePkg(res.pkg)
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : '模板分享包解析失败')
+        }
+      }
+      return
+    }
     const pdfEntries = files.filter((f) => f.name.toLowerCase().endsWith('.pdf'))
     if (pdfEntries.length > 0) {
       for (const entry of pdfEntries) {
@@ -375,10 +419,51 @@ export default function App() {
       {isDragging && (
         <div className="absolute inset-0 z-50 pointer-events-none flex items-center justify-center bg-blue-500/10 border-4 border-dashed border-blue-500">
           <div className="bg-white/90 dark:bg-card/90 px-6 py-3 rounded-xl text-blue-600 font-semibold shadow-lg">
-            松开以打开 / 替换 PDF（或拖入图片转 PDF）
+            松开以打开 PDF、图片转 PDF 或导入 .sdtemplate.json 模板包
           </div>
         </div>
       )}
+
+      {/* 【FEAT-63】全局快捷命令面板 & 拖拽模板分享包导入弹窗 */}
+      <Suspense fallback={null}>
+        {showCommandPalette && (
+          <CommandPalette
+            onClose={() => setShowCommandPalette(false)}
+            onOpenPdf={async () => {
+              const paths = await window.electronAPI.selectPdf()
+              if (paths && paths.length > 0) {
+                for (const p of paths) await openPdfFile(p)
+              }
+            }}
+            onToggleTheme={() => setThemeMode(themeMode === 'dark' ? 'light' : 'dark')}
+            onToggleLocale={toggleLocale}
+          />
+        )}
+        {droppedTemplatePkg && (
+          <TemplateImportMapModal
+            pkg={droppedTemplatePkg}
+            localStamps={stampConfigs}
+            existingTemplates={useStampStore.getState().templates}
+            onClose={() => setDroppedTemplatePkg(null)}
+            onConfirmImport={async (payload: { newStamps: StampConfig[]; template: StampTemplate }) => {
+              try {
+                if (payload.newStamps.length > 0) {
+                  const nextStamps = [...useStampStore.getState().stampConfigs, ...payload.newStamps]
+                  useStampStore.getState().setStampConfigs(nextStamps)
+                  await window.electronAPI.saveStamps(nextStamps)
+                }
+                await window.electronAPI.saveTemplate(payload.template)
+                const latest = await window.electronAPI.listTemplates()
+                useStampStore.getState().setTemplates(latest)
+                setDroppedTemplatePkg(null)
+                toast.success(`已导入模板「${payload.template.name}」`)
+              } catch (err) {
+                toast.error('保存导入模板失败：' + (err instanceof Error ? err.message : '未知错误'))
+              }
+            }}
+          />
+        )}
+      </Suspense>
 
       {/* BUG-14：非阻塞 UI 容器，替代原生 alert/confirm */}
       <ToastContainer />

@@ -31,14 +31,17 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
   const watermark = useStampStore((s) => s.watermark)
   const pdfBuffer = useStampStore((s) => s.pdfBuffer)
   const pdfPassword = useStampStore((s) => s.pdfPassword)
+  const redactions = useStampStore((s) => s.redactions)
   const isEncryptedPdf = Boolean(pdfPassword)
+  const hasRedactions = redactions.length > 0
 
   const hasActiveWatermark =
     watermark.enabled &&
     (watermark.mode === 'image' ? Boolean(watermark.imageBase64) : Boolean(watermark.text.trim()))
 
-  // 【FEAT-12/30/51】扁平化与压缩选项（加密 PDF 自动开启扁平化以打通解密导出闭环）
-  const [flatten, setFlatten] = useState(isEncryptedPdf)
+  // 【FEAT-12/30/51/60】扁平化与压缩选项（加密 PDF 强制开启；含涂黑脱敏框时默认推荐勾选）
+  const [flatten, setFlatten] = useState(isEncryptedPdf || hasRedactions)
+  const [stripMetadata, setStripMetadata] = useState(false)
   const [dpi, setDpi] = useState<150 | 200 | 300>(200)
   const [jpegQuality, setJpegQuality] = useState(0.85)
   // 【FEAT-14/31/55】签名选项 + 自定义签名原因/地点 + 自签名证书生成弹窗
@@ -140,8 +143,8 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
       pageCount: pdfFile.pageCount,
       sha256,
     })
-    if (stamps.length === 0 && crossPageStamps.length === 0 && !hasActiveWatermark) {
-      toast.warning('请先放置印章、添加骑缝章或配置水印')
+    if (stamps.length === 0 && crossPageStamps.length === 0 && !hasActiveWatermark && redactions.length === 0) {
+      toast.warning('请先放置印章、添加骑缝章、绘制脱敏遮罩或配置水印')
       return
     }
     if (certPath && !certInfo) {
@@ -156,11 +159,13 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
 
     setBusy(true)
     try {
-      // 1) 准备盖章参数（含文字/图片水印）
+      // 1) 准备盖章参数（含文字/图片水印、脱敏遮罩与元数据清理）
       const stampParams: Parameters<typeof window.electronAPI.stampPdf>[0] = {
         filePath: pdfFile.filePath,
         stamps,
         crossPageStamps,
+        ...(redactions.length > 0 ? { redactions } : {}),
+        ...(stripMetadata ? { stripMetadata: true } : {}),
       }
       if (hasActiveWatermark) {
         stampParams.watermark =
@@ -194,7 +199,7 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
         stampParams.pdfBytes = cleanUnencryptedPdf
         const stampedClean = await window.electronAPI.stampPdf(stampParams)
         const finalPages = await rasterizePdfPages(stampedClean, dpi, undefined, jpegQuality)
-        bytes = await window.electronAPI.flattenPdf(finalPages, { dpi, jpegQuality })
+        bytes = await window.electronAPI.flattenPdf(finalPages, { dpi, jpegQuality, stripMetadata })
       } else {
         // 【FEAT-20】页面被删改 / 合并 / 图片转 PDF 后，优先用内存字节盖章
         if (pdfBuffer) {
@@ -213,7 +218,7 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
             },
             jpegQuality
           )
-          const options: FlattenOptions = { dpi, jpegQuality }
+          const options: FlattenOptions = { dpi, jpegQuality, stripMetadata }
           bytes = await window.electronAPI.flattenPdf(pages, options)
         }
       }
@@ -338,6 +343,29 @@ export function ExportOptionsModal({ onClose }: ExportOptionsModalProps) {
               </p>
             ) : (
               <p className="text-xs text-gray-400">未启用（可在右侧「水印」标签页配置文字或图片水印）</p>
+            )}
+          </section>
+
+          {/* 【FEAT-59/60】隐私安全：敏感元数据清理 & 涂黑脱敏提示 */}
+          <section className="border rounded-lg p-3 space-y-2">
+            <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={stripMetadata}
+                onChange={(e) => setStripMetadata(e.target.checked)}
+              />
+              清理 PDF 敏感元数据
+            </label>
+            <p className="text-xs text-gray-400 pl-6">
+              移除原文档的作者、主题、关键词与软件生成痕迹，防止外发泄露内部信息。
+            </p>
+            {hasRedactions && (
+              <div className="ml-6 p-2 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
+                当前文档含 <strong>{redactions.length}</strong> 处涂黑脱敏遮罩。
+                {flatten || isEncryptedPdf
+                  ? '已勾选扁平化，遮罩将彻底烧录进像素层，底层文字无法提取。'
+                  : '注意：未勾选扁平化时仅以矢量矩形覆盖，建议勾选下方「扁平化 PDF」以彻底防止底层文字被复制！'}
+              </div>
             )}
           </section>
 

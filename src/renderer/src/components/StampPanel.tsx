@@ -58,7 +58,9 @@ const WatermarkPanel = lazy(() =>
 import { dynamicStampBadge } from '../../../core/dynamicStamp'
 import { isStampPinProtected } from '../../../core/stampPin'
 import { buildSharedTemplatePackage, type SharedTemplatePackage } from '../../../core/templateShare'
-import type { StampConfig, CrossPageStampConfig, StampTemplate } from '@shared/index'
+import { expandStampGroupToPage } from '../../../core/stampGroup'
+import { findLockedStampIds } from '../../../core/pinGuard'
+import type { StampConfig, CrossPageStampConfig, StampTemplate, StampGroup } from '@shared/index'
 
 /** 【FEAT-07/49/54】预设分类筛选标签（含置顶收藏、文字、防伪、页码分类） */
 const CATEGORY_FILTERS = ['全部', '已置顶', '公章', '财务', '签名', '文字', '防伪', '页码', '未分类']
@@ -112,6 +114,8 @@ export function StampPanel() {
   const unlockedStampIds = useStampStore((s) => s.unlockedStampIds)
   const unlockStamp = useStampStore((s) => s.unlockStamp)
   const lockStamp = useStampStore((s) => s.lockStamp)
+  const stampGroups = useStampStore((s) => s.stampGroups)
+  const removeStampGroup = useStampStore((s) => s.removeStampGroup)
 
   const [activeTab, setActiveTab] = useState<'stamps' | 'templates' | 'crosspage' | 'watermark'>('stamps')
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null)
@@ -180,6 +184,29 @@ export function StampPanel() {
     } catch (err) {
       toast.error('保存导入模板失败：' + (err instanceof Error ? err.message : '未知错误'))
     }
+  }
+
+  /** 【FEAT-61】一键整组放置印章组合到当前页 */
+  const handlePlaceStampGroup = (group: StampGroup) => {
+    if (!pdfFile) {
+      toast.warning('请先打开 PDF 文档后再放置印章组合')
+      return
+    }
+    const locked = findLockedStampIds(
+      group.items.map((i) => i.stampConfigId),
+      stampConfigs,
+      unlockedStampIds
+    )
+    if (locked.length > 0) {
+      toast.warning('组合内含受 PIN 保护的未解锁印章，请先解锁后再放置')
+      return
+    }
+    const pageIdx = currentPageSafe()
+    const expanded = expandStampGroupToPage(group, pageIdx)
+    for (const item of expanded) {
+      placeStamp(pageIdx, item)
+    }
+    toast.success(`已整组放置「${group.name}」（${expanded.length} 枚）`)
   }
 
   /** 【FEAT-54】切换印章置顶状态 */
@@ -564,6 +591,43 @@ export function StampPanel() {
                 <Upload size={12} /> {t('panel.importBackup')}
               </button>
             </div>
+
+            {/* 【FEAT-61】印章组合预设（多选保存的落款套件） */}
+            {stampGroups.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-gray-100 dark:border-border">
+                <div className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                  落款组合套件（{stampGroups.length}）
+                </div>
+                <div className="space-y-1">
+                  {stampGroups.map((grp) => (
+                    <div
+                      key={grp.id}
+                      className="flex items-center justify-between gap-1 px-2 py-1.5 rounded border border-indigo-100 dark:border-indigo-900 bg-indigo-50/40 dark:bg-indigo-950/20 text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handlePlaceStampGroup(grp)}
+                        className="flex-1 text-left truncate hover:text-indigo-700 font-medium"
+                        title="点击一键整组落章到当前页"
+                      >
+                        {grp.name} ({grp.items.length}枚)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          removeStampGroup(grp.id)
+                          toast.info(`已删除组合：${grp.name}`)
+                        }}
+                        className="text-gray-400 hover:text-red-500 p-0.5"
+                        title="删除组合"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* 印章网格（按置顶优先 + 自定义顺序 + 搜索 + 分类过滤） */}
             <div className="grid grid-cols-2 gap-2">

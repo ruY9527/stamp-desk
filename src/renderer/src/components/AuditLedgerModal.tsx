@@ -18,9 +18,12 @@ import {
   Layers3,
   Droplets,
   Loader2,
+  ShieldAlert,
+  BarChart3,
 } from 'lucide-react'
 import { filterAuditRecords, AUDIT_SOURCE_LABELS, formatAuditTime } from '../../../core/auditExport'
 import type { AuditRecord, AuditSource } from '../../../core/auditExport'
+import { verifyAuditChain, summarizeAuditRecords } from '../../../core/auditChain'
 import { toast } from './Toast'
 import { confirmDialog } from './ConfirmDialog'
 import { useI18n } from '../hooks/useI18n'
@@ -59,6 +62,7 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
   const [exporting, setExporting] = useState(false)
+  const [showStats, setShowStats] = useState(false)
   const mountedRef = useRef(true)
   const reloadSeqRef = useRef(0)
 
@@ -151,6 +155,10 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
   }
 
   const successCount = filtered.filter((r) => r.status === 'success').length
+  // 【FEAT-64】防篡改哈希链自检与近 30 天用印统计
+  const chainResult = useMemo(() => verifyAuditChain(records), [records])
+  const stats30 = useMemo(() => summarizeAuditRecords(records, 30), [records])
+  const brokenIdSet = useMemo(() => new Set(chainResult.brokenIds), [chainResult.brokenIds])
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={safeClose}>
@@ -165,8 +173,38 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
             <span className="text-xs text-gray-400">
               共 {filtered.length} 条 · 成功 {successCount} 条
             </span>
+            {chainResult.checkedCount > 0 && (
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                  chainResult.intact
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                    : 'bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
+                }`}
+                title={
+                  chainResult.intact
+                    ? `已校验 ${chainResult.checkedCount} 条哈希链记录，未发现篡改或删行`
+                    : `检测到 ${chainResult.brokenIds.length} 条记录哈希不匹配或断链！`
+                }
+              >
+                {chainResult.intact ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
+                {chainResult.intact
+                  ? `链式完整 (${chainResult.checkedCount})`
+                  : `发现 ${chainResult.brokenIds.length} 处异常`}
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-1">
+            <button
+              onClick={() => setShowStats((v) => !v)}
+              className={`px-2 py-1 text-xs rounded border flex items-center gap-1 ${
+                showStats
+                  ? 'bg-blue-50 text-blue-600 border-blue-300 dark:bg-blue-950/40 dark:text-blue-300'
+                  : 'border-gray-200 dark:border-border text-gray-600 dark:text-muted-foreground hover:bg-gray-50'
+              }`}
+              title="查看近 30 天用印统计看板"
+            >
+              <BarChart3 size={13} /> 统计
+            </button>
             <button
               onClick={() => void reload()}
               disabled={loading || exporting}
@@ -184,6 +222,53 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
             </button>
           </div>
         </div>
+
+        {/* 【FEAT-64】近 30 天用印统计轻看板（纯 CSS 可视化，零图表库依赖） */}
+        {showStats && (
+          <div className="px-5 py-3 border-b border-gray-200 dark:border-border bg-blue-50/40 dark:bg-secondary/30 grid grid-cols-3 gap-4 text-xs">
+            <div className="space-y-1">
+              <div className="text-gray-500 dark:text-muted-foreground">近 30 天用印概览</div>
+              <div className="text-lg font-bold text-gray-800 dark:text-foreground">
+                {stats30.total} <span className="text-xs font-normal text-gray-500">次</span>
+              </div>
+              <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                成功率 {stats30.successRate}%（成功 {stats30.successCount} / 失败 {stats30.failedCount}）
+              </div>
+            </div>
+            <div className="space-y-1">
+              <div className="text-gray-500 dark:text-muted-foreground">按来源分布</div>
+              <div className="grid grid-cols-2 gap-1 text-[11px]">
+                <span>单文件：{stats30.bySource.single}</span>
+                <span>批量：{stats30.bySource.batch}</span>
+                <span>热文件夹：{stats30.bySource.watch}</span>
+                <span>CLI：{stats30.bySource.cli}</span>
+              </div>
+            </div>
+            <div className="space-y-1">
+              <div className="text-gray-500 dark:text-muted-foreground">高频印章 Top 5</div>
+              {stats30.topStamps.length === 0 ? (
+                <div className="text-gray-400 text-[11px]">暂无统计数据</div>
+              ) : (
+                <div className="space-y-1">
+                  {stats30.topStamps.map((s) => (
+                    <div key={s.name} className="flex items-center gap-1.5 text-[11px]">
+                      <span className="truncate w-24" title={s.name}>{s.name}</span>
+                      <div className="flex-1 h-1.5 bg-gray-200 dark:bg-secondary rounded overflow-hidden">
+                        <div
+                          className="h-full bg-blue-500 rounded"
+                          style={{
+                            width: `${Math.max(8, Math.round((s.count / Math.max(1, stats30.topStamps[0].count)) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="text-gray-500 w-6 text-right">{s.count}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 筛选区 */}
         <div className="px-5 py-2.5 flex items-center gap-2 flex-wrap border-b border-gray-100 dark:border-border bg-gray-50 dark:bg-secondary/40">
@@ -281,7 +366,9 @@ export function AuditLedgerModal({ onClose }: { onClose: () => void }) {
                 {filtered.map((r) => (
                   <tr
                     key={r.id}
-                    className="border-b border-gray-100 dark:border-border/60 hover:bg-gray-50 dark:hover:bg-secondary/50"
+                    className={`border-b border-gray-100 dark:border-border/60 hover:bg-gray-50 dark:hover:bg-secondary/50 ${
+                      brokenIdSet.has(r.id) ? 'bg-red-50/70 dark:bg-red-950/30' : ''
+                    }`}
                   >
                     <td className="px-3 py-1.5 whitespace-nowrap text-gray-600 dark:text-muted-foreground">
                       {formatAuditTime(r.timestamp)}

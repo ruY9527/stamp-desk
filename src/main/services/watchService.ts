@@ -367,7 +367,8 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
       filePath,
       stamps,
       crossPageStamps,
-      template.watermark
+      template.watermark,
+      { stripMetadata: rule.stripMetadata }
     )
     if (!isRuntimeActive()) return
 
@@ -376,7 +377,10 @@ async function processFile(runtime: WatchRuleRuntime, filePath: string): Promise
     if (rule.flatten) {
       const pages = await rasterizePdfHeadless(pdfBytes, rule.flattenDpi || 200)
       if (!isRuntimeActive()) return
-      pdfBytes = await pdfService.createFlattenedPdf(pages)
+      pdfBytes = await pdfService.createFlattenedPdf(pages, {
+        dpi: rule.flattenDpi || 200,
+        stripMetadata: rule.stripMetadata,
+      })
       flattened = true
     }
 
@@ -769,4 +773,97 @@ export async function stopWatch(): Promise<void> {
   stopAllRuntimes()
   rules = rules.map((r) => ({ ...r, enabled: false }))
   await storageService.saveWatchRules(rules)
+}
+
+/** 【FEAT-65】列出某条热文件夹规则 failed/ 隔离目录中的失败 PDF 及错误原因 */
+export async function listFailedFiles(ruleId: string): Promise<import('../../types').WatchFailedFile[]> {
+  await ensureRulesLoaded()
+  const rule = rules.find((r) => r.id === ruleId)
+  if (!rule?.watchDir) return []
+  const failedDir = path.join(rule.watchDir, 'failed')
+  try {
+    const entries = await fs.promises.readdir(failedDir, { withFileTypes: true })
+    const out: import('../../types').WatchFailedFile[] = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.pdf')) continue
+      const fullPath = path.join(failedDir, entry.name)
+      let stat: fs.Stats
+      try {
+        stat = await fs.promises.stat(fullPath)
+      } catch {
+        continue
+      }
+      let errorText = '未知错误'
+      try {
+        errorText = (await fs.promises.readFile(`${fullPath}.error.txt`, 'utf-8')).trim() || '未知错误'
+      } catch {
+        // 无伴随 error.txt 时保留默认文案
+      }
+      out.push({
+        fileName: entry.name,
+        filePath: fullPath,
+        errorText,
+        failedAt: stat.mtimeMs,
+        size: stat.size,
+      })
+    }
+    return out.sort((a, b) => b.failedAt - a.failedAt)
+  } catch {
+    return []
+  }
+}
+
+/** 【FEAT-65】把隔离目录中的失败 PDF 移回监控目录重新投递，并清理对应 .error.txt */
+export async function requeueFailedFile(ruleId: string, fileName: string): Promise<boolean> {
+  await ensureRulesLoaded()
+  const rule = rules.find((r) => r.id === ruleId)
+  if (!rule?.watchDir) return false
+  const safeName = path.basename(fileName || '')
+  if (!safeName || !safeName.toLowerCase().endsWith('.pdf')) return false
+  const failedDir = path.join(rule.watchDir, 'failed')
+  const srcPath = path.join(failedDir, safeName)
+  if (!fs.existsSync(srcPath)) return false
+
+  const existsFn = (p: string) => {
+    try {
+      return fs.existsSync(p)
+    } catch {
+      return false
+    }
+  }
+  const targetPath =
+    resolveConflictPath(path.join(rule.watchDir, safeName), 'rename', existsFn) ||
+    path.join(rule.watchDir, safeName)
+
+  await fs.promises.rename(srcPath, targetPath)
+  await fs.promises.unlink(`${srcPath}.error.txt`).catch(() => {})
+
+  // 若规则当前正在运行，移除旧 processedFiles 缓存并立即入队
+  const rt = runtimes.get(rule.id)
+  if (rt) {
+    rt.processedFiles.delete(watchPathKey(targetPath))
+  }
+  return true
+}
+
+/** 【FEAT-65】清空某条规则 failed/ 隔离目录中的所有失败文件与错误说明 */
+export async function clearFailedFiles(ruleId: string): Promise<number> {
+  await ensureRulesLoaded()
+  const rule = rules.find((r) => r.id === ruleId)
+  if (!rule?.watchDir) return 0
+  const failedDir = path.join(rule.watchDir, 'failed')
+  let removed = 0
+  try {
+    const entries = await fs.promises.readdir(failedDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      if (entry.name.toLowerCase().endsWith('.pdf') || entry.name.toLowerCase().endsWith('.error.txt')) {
+        await fs.promises.unlink(path.join(failedDir, entry.name)).catch(() => {})
+        if (entry.name.toLowerCase().endsWith('.pdf')) removed++
+      }
+    }
+  } catch {
+    return 0
+  }
+  return removed
 }

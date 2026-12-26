@@ -29,6 +29,7 @@ import {
   Type,
   ShieldCheck,
   RefreshCw,
+  EyeOff,
 } from 'lucide-react'
 import { useStampStore } from '../stores/useStampStore'
 import { buildStampedFilePath, generateId } from '../utils/file'
@@ -225,6 +226,9 @@ export function Toolbar() {
   const templates = useStampStore((s) => s.templates)
   const boundaryHint = useStampStore((s) => s.boundaryHint)
   const exitTemplateEdit = useStampStore((s) => s.exitTemplateEdit)
+  const redactionMode = useStampStore((s) => s.redactionMode)
+  const setRedactionMode = useStampStore((s) => s.setRedactionMode)
+  const redactionCount = useStampStore((s) => s.redactions.length)
   const editingTemplate = templates.find((t) => t.id === editingTemplateId) || null
 
   // 【FEAT-11】页码输入框临时值（回车跳转到指定页）
@@ -687,6 +691,18 @@ export function Toolbar() {
         </button>
         {pdfFile && (
           <>
+            {/* 【FEAT-60】涂黑脱敏模式开关 */}
+            <button
+              onClick={() => setRedactionMode(!redactionMode)}
+              className={`px-2.5 py-1.5 text-sm border rounded-md transition-colors flex items-center gap-1 ${
+                redactionMode
+                  ? 'bg-gray-900 text-white border-gray-900 dark:bg-amber-500 dark:border-amber-500 dark:text-black'
+                  : 'hover:bg-gray-50 dark:hover:bg-secondary'
+              }`}
+              title="在页面上拖拽绘制涂黑/涂白敏感信息脱敏遮罩"
+            >
+              <EyeOff size={14} /> 脱敏{redactionCount > 0 ? ` (${redactionCount})` : ''}
+            </button>
             {/* 【FEAT-26】自由文字批注章 */}
             <button
               onClick={() => setShowTextStamp(true)}
